@@ -82,3 +82,38 @@ class OTLPTestCase(test.TestCase):
     def test_process_tags(self):
         # Need to be implemented.
         pass
+
+    def test_create_span_tags_rbac(self):
+        payload = {
+            "info": {
+                "rbac": {
+                    "decision": "allow",
+                    "count": 1,
+                    "shadow": False,
+                    "roles": ["admin", "member"],
+                    "scope": {"project_id": "p1", "domain_id": None},
+                    "skip_me": None,
+                }
+            }
+        }
+
+        tags = self.driver.create_span_tags(payload)
+
+        self.assertEqual({
+            "rbac.decision": "allow",
+            "rbac.count": 1,
+            "rbac.shadow": False,
+            "rbac.roles": "admin,member",
+            "rbac.scope.project_id": "p1",
+        }, tags)
+
+    def test_notify_stop_forwards_rbac_attributes(self):
+        payload_stop = dict(self.payload_stop, name="rbac.enforce-stop",
+                             info={"rbac": {"decision": "deny"}})
+
+        self.driver.notify(self.payload_start)
+        span = self.driver.spans[0]
+        span.set_attributes = mock.MagicMock()
+        self.driver.notify(payload_stop)
+
+        span.set_attributes.assert_called_once_with({"rbac.decision": "deny"})

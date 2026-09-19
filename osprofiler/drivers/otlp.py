@@ -145,6 +145,10 @@ class OTLP(base.Driver):
             if payload.get("info", {}).get("requests"):
                 span.set_attribute(
                     "status_code", payload["info"]["requests"]["status_code"])
+            # pf9 start: forward rbac payload fields set on stop (e.g. decision)
+            if payload.get("info", {}).get("rbac"):
+                span.set_attributes(self.create_span_tags(payload))
+            # pf9 end
             # pf9 start: Set span status and error info
             if payload["info"].get("etype"):
                 span.set_attribute("error", True)
@@ -205,5 +209,38 @@ class OTLP(base.Driver):
             if "kwargs" in info["function"]:
                 tags["kwargs"] = info["function"]["kwargs"]
             tags["name"] = info["function"]["name"]
+        # pf9 start: rbac payload, forwarded as flat rbac.<key> attributes
+        elif info.get("rbac"):
+            tags.update(self._flatten_rbac(info["rbac"]))
+        # pf9 end
 
         return tags
+
+    # pf9 start: rbac payload flattening
+    def _flatten_rbac(self, rbac):
+        """Flatten an rbac info dict into rbac.<key> span attributes.
+
+        Strings, numbers and booleans are kept as is, lists are joined
+        with commas, nested dicts are flattened one level with dots,
+        and None values are skipped.
+        """
+        tags = {}
+        for key, value in rbac.items():
+            if isinstance(value, dict):
+                for subkey, subvalue in value.items():
+                    flat = self._flatten_rbac_value(subvalue)
+                    if flat is not None:
+                        tags["rbac.{}.{}".format(key, subkey)] = flat
+            else:
+                flat = self._flatten_rbac_value(value)
+                if flat is not None:
+                    tags["rbac.{}".format(key)] = flat
+        return tags
+
+    def _flatten_rbac_value(self, value):
+        if value is None:
+            return None
+        if isinstance(value, (list, tuple)):
+            return ",".join(str(v) for v in value)
+        return value
+    # pf9 end
