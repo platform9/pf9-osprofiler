@@ -316,7 +316,6 @@ class OTLP(base.Driver):
         # and it was observed dropping attributes under load.
         attributes = dict(_env_resource_attributes())
         attributes.update({"service.name": service_name, "host.name": host})
-        self.resource_attributes = attributes
         resource = Resource(attributes=attributes)
         # pf9 end
 

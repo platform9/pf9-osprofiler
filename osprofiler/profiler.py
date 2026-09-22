@@ -21,7 +21,6 @@ import logging
 import re
 import socket
 import threading
-import types
 
 from oslo_utils import importutils
 from oslo_utils import reflection

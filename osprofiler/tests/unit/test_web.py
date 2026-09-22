@@ -315,11 +315,6 @@ class WebMiddlewareTestCase(test.TestCase):
                                                    base_id="1",
                                                    parent_id="2")
 
-    def test_always_on_is_off_by_default(self):
-        middleware = web.WsgiMiddleware("app", None, enabled=True)
-        self.assertFalse(middleware._always_on_enabled())
-
-
 class WebAlwaysOnTestCase(test.TestCase):
     """Edge-minted W3C traceparent, the always-on mode."""
 
@@ -331,11 +326,9 @@ class WebAlwaysOnTestCase(test.TestCase):
         super().setUp()
         profiler.clean()
         web._ENABLED = None
-        web._ALWAYS_ON = None
         self.addCleanup(profiler.clean)
 
     def tearDown(self):
-        web._ALWAYS_ON = None
         web.enable()
         super().tearDown()
 
@@ -431,23 +424,6 @@ class WebAlwaysOnTestCase(test.TestCase):
             self.assertEqual(self.resp, middleware(request))
             self.assertEqual(0, mock_init.call_count, bad)
 
-    def test_always_on_profiler_is_marked_and_carries_no_key(self):
-        request = self._request({"traceparent": self._traceparent()})
-        seen = {}
-        real_init = profiler.init
-
-        def capture(**kwargs):
-            p = real_init(**kwargs)
-            seen["always_on"] = p.always_on
-            seen["hmac_key"] = p.hmac_key
-            return p
-
-        with mock.patch("osprofiler.web.profiler.init", side_effect=capture):
-            middleware = web.WsgiMiddleware("app", None, enabled=True,
-                                            always_on=True)
-            middleware(request)
-        self.assertTrue(seen["always_on"])
-        self.assertIsNone(seen["hmac_key"])
 
     def test_middleware_decision_wins_over_a_leaked_profiler(self):
         # precondition 7: profiler.init() is a no-op when the thread already

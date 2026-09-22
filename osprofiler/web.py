@@ -107,8 +107,6 @@ def get_trace_id_headers():
 
 _ENABLED = None
 _HMAC_KEYS = None
-#: Always-on mode. None means "not set globally, use the middleware's own flag".
-_ALWAYS_ON = None
 
 
 def disable():
@@ -117,19 +115,14 @@ def disable():
     _ENABLED = False
 
 
-def enable(hmac_keys=None, always_on=None):
+def enable(hmac_keys=None):
     """Enable middleware.
 
     :param hmac_keys: Comma-separated HMAC keys for traditional tracing.
-    :param always_on: Also start a trace from an inbound edge-minted W3C
-                      traceparent, with no key required. Defaults to leaving
-                      whatever the middleware was constructed with.
     """
-    global _ENABLED, _HMAC_KEYS, _ALWAYS_ON
+    global _ENABLED, _HMAC_KEYS
     _ENABLED = True
     _HMAC_KEYS = utils.split(hmac_keys or "")
-    if always_on is not None:
-        _ALWAYS_ON = always_on
 
 
 # pf9 start: WsgiMiddleware with W3C traceparent support
@@ -154,9 +147,6 @@ class WsgiMiddleware:
         self.enabled = self._str_to_bool(enabled)
         self.always_on = self._str_to_bool(always_on)
         self.hmac_keys = utils.split(hmac_keys or "")
-
-    def _always_on_enabled(self):
-        return _ALWAYS_ON if _ALWAYS_ON is not None else self.always_on
 
     @staticmethod
     def _str_to_bool(value):
@@ -195,10 +185,14 @@ class WsgiMiddleware:
 
         if not self._trace_is_valid(trace_info):
             # No valid signature. Always-on mode: join an edge-minted
-            # traceparent instead, with no key.
-            trace_info = self._always_on_trace_info(request)
-            if trace_info is None:
+            # traceparent instead, with no key. hmac_key None is the marker,
+            # see _Profiler.__init__.
+            w3c_tid, w3c_pid, sampled = extract_w3c_context(request.headers)
+            if not (self.always_on and w3c_tid and sampled):
                 return request.get_response(self.application)
+            trace_info = {"hmac_key": None,
+                          "base_id": str(uuid.UUID(w3c_tid)),
+                          "parent_id": w3c_pid}
 
         # NOTE(pf9): the inbound traceparent deliberately does NOT override the
         # base_id of a signed trace. It used to, unconditionally, which meant
@@ -253,24 +247,4 @@ class WsgiMiddleware:
             profiler.stop(info=stop_info)
             profiler.clean()
 
-    def _always_on_trace_info(self, request):
-        """Build trace_info from an edge-minted traceparent, or None.
-
-        Returns None when always-on is off, when there is no usable
-        traceparent, or when the edge marked the request not-sampled.
-        """
-        if not self._always_on_enabled():
-            return None
-        w3c_trace_id, w3c_parent_id, sampled = extract_w3c_context(
-            request.headers)
-        if not w3c_trace_id or not sampled:
-            return None
-        # hmac_key None is the always-on marker, see _Profiler.__init__
-        return {
-            "hmac_key": None,
-            "base_id": "{}-{}-{}-{}-{}".format(
-                w3c_trace_id[:8], w3c_trace_id[8:12], w3c_trace_id[12:16],
-                w3c_trace_id[16:20], w3c_trace_id[20:]),
-            "parent_id": w3c_parent_id,
-        }
 # pf9 end

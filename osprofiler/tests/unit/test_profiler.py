@@ -16,6 +16,7 @@
 import collections
 import copy
 import datetime
+import logging
 import re
 from unittest import mock
 
@@ -619,3 +620,63 @@ class TraceWithMetaclassTestCase(test.TestCase):
         self.assertIn(mock_start.call_args_list[0],
                       possible_mock_calls("rpc", expected_info))
         mock_stop.assert_called_once_with(info=None)
+
+
+class LogIdsTestCase(test.TestCase):
+    """The log record factory installed at import time.
+
+    Untested until now, and it is the path that took nova-compute down on
+    2026-09-21: an earlier version set record.extra to a MappingProxyType,
+    oslo.privsep msgpack-serializes log records to its parent, and the
+    privsep daemon died on "can not serialize 'mappingproxy' object".
+    """
+
+    def setUp(self):
+        super().setUp()
+        profiler.clean()
+        self.addCleanup(profiler.clean)
+
+    @staticmethod
+    def _record():
+        return logging.getLogRecordFactory()(
+            "n", logging.INFO, "p", 1, "msg", None, None)
+
+    def test_untraced_record_carries_the_zero_sentinel(self):
+        r = self._record()
+        self.assertEqual("0", r.otelTraceID)
+        self.assertEqual("0", r.otelSpanID)
+        self.assertEqual({"otelTraceID": "0", "otelSpanID": "0"}, r.extra)
+
+    def test_traced_record_carries_hex_ids_and_the_color_token(self):
+        profiler.init("key", base_id="8d64d333-d1d9-4672-b246-53e5454c4b62")
+        r = self._record()
+        self.assertEqual(32, len(r.otelTraceID))
+        self.assertEqual(16, len(r.otelSpanID))
+        int(r.otelTraceID, 16)
+        int(r.otelSpanID, 16)
+        # %(color)s is how a TEXT log line carries the ids; the collector's
+        # otel-ids operator matches exactly this shape
+        self.assertEqual("[trace=%s span=%s] " % (r.otelTraceID, r.otelSpanID),
+                         r.color)
+
+    def test_extra_is_a_plain_dict_and_msgpack_safe(self):
+        """The nova-compute regression guard. Do not relax this."""
+        import msgpack
+        for setup in (lambda: None,
+                      lambda: profiler.init("key", base_id="b", parent_id="p")):
+            profiler.clean()
+            setup()
+            r = self._record()
+            self.assertIs(dict, type(r.extra))
+            msgpack.packb(r.extra, use_bin_type=True)
+
+    def test_extra_is_fresh_per_record(self):
+        a, b = self._record(), self._record()
+        self.assertIsNot(a.extra, b.extra)
+        a.extra["otelTraceID"] = "mutated"
+        self.assertEqual("0", b.extra["otelTraceID"])
+
+    def test_factory_is_installed_once(self):
+        f = logging.getLogRecordFactory()
+        profiler._install_log_ids()
+        self.assertIs(f, logging.getLogRecordFactory())

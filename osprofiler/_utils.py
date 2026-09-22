@@ -212,8 +212,6 @@ def redact(text, limit=None):
         q = q if q in "'\"" else ""
         out += (text[pos:m.end(1)], q, "***", q)
         pos = m.end(2)
-    if out:
-        out.append(text[pos:])
-        text = "".join(out)
-    return _URL_CRED_RE.sub(r"\1***@", text)
+    out.append(text[pos:])
+    return _URL_CRED_RE.sub(r"\1***@", "".join(out))
 # pf9 end
