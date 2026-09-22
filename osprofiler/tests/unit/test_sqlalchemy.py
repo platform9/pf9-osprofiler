@@ -17,6 +17,7 @@ import contextlib
 from unittest import mock
 
 
+from osprofiler import profiler
 from osprofiler import sqlalchemy
 from osprofiler.tests import test
 
@@ -25,6 +26,7 @@ class SqlalchemyTracingTestCase(test.TestCase):
 
     @mock.patch("osprofiler.sqlalchemy.profiler")
     def test_before_execute(self, mock_profiler):
+        mock_profiler.is_always_on.return_value = False
         handler = sqlalchemy._before_cursor_execute("sql")
 
         handler(mock.MagicMock(), 1, 2, 3, 4, 5)
@@ -33,12 +35,14 @@ class SqlalchemyTracingTestCase(test.TestCase):
 
     @mock.patch("osprofiler.sqlalchemy.profiler")
     def test_after_execute(self, mock_profiler):
+        mock_profiler.is_always_on.return_value = False
         handler = sqlalchemy._after_cursor_execute()
         handler(mock.MagicMock(), 1, 2, 3, 4, 5)
         mock_profiler.stop.assert_called_once_with()
 
     @mock.patch("osprofiler.sqlalchemy.profiler")
     def test_after_execute_with_sql_result(self, mock_profiler):
+        mock_profiler.is_always_on.return_value = False
         handler = sqlalchemy._after_cursor_execute(hide_result=False)
         cursor = mock.MagicMock()
         cursor._rows = (1,)
@@ -52,6 +56,7 @@ class SqlalchemyTracingTestCase(test.TestCase):
 
     @mock.patch("osprofiler.sqlalchemy.profiler")
     def test_handle_error(self, mock_profiler):
+        mock_profiler.is_always_on.return_value = False
         original_exception = Exception("error")
         chained_exception = Exception("error and the reason")
 
@@ -166,3 +171,62 @@ class SqlalchemyTracingTestCase(test.TestCase):
         sqlalchemy.add_tracing(sa, engine, "sql")
         self.assertTrue(mock_after_exc.called)
         self.assertTrue(mock_before_exc.called)
+
+
+class AlwaysOnSqlExclusionTestCase(test.TestCase):
+    """Always-on traces skip SQL spans; signed traces keep them."""
+
+    def setUp(self):
+        super().setUp()
+        profiler.clean()
+        self.addCleanup(profiler.clean)
+
+    def test_signed_trace_still_records_sql(self):
+        profiler.init("secret", base_id="b", parent_id="p")
+        self.assertFalse(sqlalchemy._skip_sql())
+
+    def test_always_on_trace_skips_sql(self):
+        profiler.init(None, base_id="b", parent_id="p")
+        self.assertTrue(sqlalchemy._skip_sql())
+
+    def test_no_profiler_does_not_skip(self):
+        # _skip_sql must be usable as a plain guard with no trace in flight
+        self.assertFalse(sqlalchemy._skip_sql())
+
+    def test_all_three_handlers_are_gated(self):
+        # gating only the before-hook is the bug: one start, two stops
+        profiler.init(None, base_id="b", parent_id="p")
+        with mock.patch.object(profiler, "start") as start, \
+                mock.patch.object(profiler, "stop") as stop:
+            sqlalchemy._before_cursor_execute("sql")(
+                mock.MagicMock(), 1, 2, 3, 4, 5)
+            sqlalchemy._after_cursor_execute()(
+                mock.MagicMock(), 1, 2, 3, 4, 5)
+            ctx = mock.MagicMock()
+            ctx.original_exception = Exception("boom")
+            sqlalchemy.handle_error(ctx)
+            self.assertEqual(0, start.call_count)
+            self.assertEqual(0, stop.call_count)
+
+    def test_span_stack_stays_balanced_across_skipped_queries(self):
+        """The B3 regression, reproduced end to end on a real profiler.
+
+        Gating only _before_cursor_execute left the stops unpaired: query 1's
+        stop popped the WSGI span and query 2's stop raised IndexError out of
+        profiler.stop() into the request.
+        """
+        p = profiler.init(None, base_id="b", parent_id="p")
+        depth_at_init = len(p._trace_stack)
+
+        with mock.patch.object(profiler, "notifier"):
+            profiler.start("wsgi")
+            before = sqlalchemy._before_cursor_execute("sql")
+            after = sqlalchemy._after_cursor_execute()
+            for _ in range(5):
+                before(mock.MagicMock(), 1, 2, 3, 4, 5)
+                after(mock.MagicMock(), 1, 2, 3, 4, 5)
+            # the WSGI span is still the one on top, and stopping it works
+            profiler.stop()
+
+        self.assertEqual(depth_at_init, len(p._trace_stack))
+        self.assertEqual(0, len(p._name))

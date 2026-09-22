@@ -16,6 +16,7 @@
 import re
 import uuid
 
+from oslo_utils import reflection
 import webob.dec
 
 from osprofiler import _utils as utils
@@ -42,16 +43,25 @@ _W3C_TRACEPARENT_RE = re.compile(
 
 
 def extract_w3c_context(headers):
-    """Extract W3C trace context from request headers."""
-    traceparent = headers.get(W3C_TRACEPARENT) or headers.get('Traceparent')
+    """Extract W3C trace context from request headers.
+
+    :returns: (trace_id, parent_id, sampled). All None/False when absent or
+              malformed.
+
+    The sampled bit used to be parsed and thrown away, which silently ignored
+    the edge's sampling decision: a "...-00" traceparent traced anyway, so
+    TraceIdRatioBased at the ingress reduced nothing. Callers must honour it.
+    """
+    traceparent = headers.get(W3C_TRACEPARENT) or headers.get("Traceparent")
     if not traceparent:
-        return None, None
+        return None, None, False
     match = _W3C_TRACEPARENT_RE.match(traceparent.lower())
     if match:
         version, trace_id, parent_id, flags = match.groups()
         if version == "00":
-            return trace_id, parent_id
-    return None, None
+            # flags is a bit field; bit 0 is "sampled"
+            return trace_id, parent_id, bool(int(flags, 16) & 0x01)
+    return None, None, False
 
 
 def generate_traceparent(trace_id=None, parent_id=None, sampled=True):
@@ -65,27 +75,40 @@ def generate_traceparent(trace_id=None, parent_id=None, sampled=True):
 
 
 def get_trace_id_headers():
-    """Get trace headers for outgoing requests."""
-    p = profiler.get()
-    if p and p.hmac_key:
-        headers = {}
-        # pf9: add W3C traceparent 
-        if p.get_id() != p.get_base_id():
-            base_id = p.get_base_id().replace("-", "")
-            span_id = format(utils.shorten_id(p.get_id()), '016x')
-            headers[W3C_TRACEPARENT] = generate_traceparent(base_id, span_id)
+    """Get trace headers for outgoing requests.
 
+    The traceparent goes out for BOTH modes, the signed headers only when we
+    actually hold a key. This whole function used to be gated on
+    `p.hmac_key`, so an always-on trace (which has none by definition) emitted
+    no headers at all, traceparent included, and died at the first HTTP hop.
+    The edge mints once at the front door; this is what carries the id through
+    every hop after it, including the many that never touch the edge.
+    """
+    p = profiler.get()
+    if not p:
+        return {}
+
+    headers = {}
+    # pf9: W3C traceparent, emitted regardless of mode
+    if p.get_id() != p.get_base_id():
+        base_id = p.get_base_id().replace("-", "")
+        span_id = format(utils.shorten_id(p.get_id()), "016x")
+        headers[W3C_TRACEPARENT] = generate_traceparent(base_id, span_id)
+
+    if p.hmac_key:
         data = {"base_id": p.get_base_id(), "parent_id": p.get_id()}
         pack = utils.signed_pack(data, p.hmac_key)
         headers[X_TRACE_INFO] = pack[0]
         headers[X_TRACE_HMAC] = pack[1]
-        return headers
-    return {}
+
+    return headers
 # pf9 end
 
 
 _ENABLED = None
 _HMAC_KEYS = None
+#: Always-on mode. None means "not set globally, use the middleware's own flag".
+_ALWAYS_ON = None
 
 
 def disable():
@@ -94,33 +117,46 @@ def disable():
     _ENABLED = False
 
 
-def enable(hmac_keys=None):
+def enable(hmac_keys=None, always_on=None):
     """Enable middleware.
 
     :param hmac_keys: Comma-separated HMAC keys for traditional tracing.
+    :param always_on: Also start a trace from an inbound edge-minted W3C
+                      traceparent, with no key required. Defaults to leaving
+                      whatever the middleware was constructed with.
     """
-    global _ENABLED, _HMAC_KEYS
+    global _ENABLED, _HMAC_KEYS, _ALWAYS_ON
     _ENABLED = True
     _HMAC_KEYS = utils.split(hmac_keys or "")
+    if always_on is not None:
+        _ALWAYS_ON = always_on
 
 
 # pf9 start: WsgiMiddleware with W3C traceparent support
 class WsgiMiddleware:
     """WSGI Middleware that enables tracing for an application."""
 
-    def __init__(self, application, hmac_keys=None, enabled=False, **kwargs):
+    def __init__(self, application, hmac_keys=None, enabled=False,
+                 always_on=False, **kwargs):
         """Initialize middleware with api-paste.ini arguments.
 
         :param application: wsgi app
         :param hmac_keys: Only trace header signed with these keys will be
                           processed.
         :param enabled: Enable/disable middleware.
+        :param always_on: Additionally start a trace from an inbound
+                          edge-minted W3C traceparent, with no key required.
+                          Default off, so an upgrade changes nothing.
         :param kwargs: Other keyword arguments (ignored).
         """
         self.application = application
         self.name = "wsgi"
         self.enabled = self._str_to_bool(enabled)
+        self.always_on = self._str_to_bool(always_on)
         self.hmac_keys = utils.split(hmac_keys or "")
+
+    def _always_on_enabled(self):
+        return _ALWAYS_ON if _ALWAYS_ON is not None else self.always_on
 
     @staticmethod
     def _str_to_bool(value):
@@ -158,18 +194,19 @@ class WsgiMiddleware:
                                          _HMAC_KEYS or self.hmac_keys)
 
         if not self._trace_is_valid(trace_info):
-            return request.get_response(self.application)
+            # No valid signature. Always-on mode: join an edge-minted
+            # traceparent instead, with no key.
+            trace_info = self._always_on_trace_info(request)
+            if trace_info is None:
+                return request.get_response(self.application)
 
-        # Use W3C trace context for cross-service correlation
-        w3c_trace_id, w3c_parent_id = extract_w3c_context(request.headers)
-        if w3c_trace_id:
-            trace_info["base_id"] = "{}-{}-{}-{}-{}".format(
-                w3c_trace_id[:8], w3c_trace_id[8:12], w3c_trace_id[12:16],
-                w3c_trace_id[16:20], w3c_trace_id[20:])
-            if w3c_parent_id:
-                trace_info["parent_id"] = w3c_parent_id
-
-        profiler.init(**trace_info)
+        # NOTE(pf9): the inbound traceparent deliberately does NOT override the
+        # base_id of a signed trace. It used to, unconditionally, which meant
+        # that the moment anything upstream started minting traceparents (an
+        # ingress with the otel module on, say) every signed --os-profile trace
+        # had its base_id rewritten per HTTP request. The trace fragmented and
+        # the id the CLI printed returned nothing. The override now only
+        # applies on the always-on path, where the traceparent IS the trace.
 
         info = {
             "request": {
@@ -179,9 +216,61 @@ class WsgiMiddleware:
                 "scheme": request.scheme
             }
         }
+        # clean() first: profiler.init() is a no-op when the thread already
+        # holds a profiler, and under eventlet a greenthread is reused across
+        # requests, so a leaked profiler would silently attach this request to
+        # the previous one's trace. The middleware's decision must always win.
+        profiler.clean()
+        profiler.init(**trace_info)
+        p = profiler.get()
+        if p is not None:
+            p.inbound_request_id = request.headers.get(
+                "X-Openstack-Request-Id")
+            p._ctx0 = (profiler._oslo_ctx.get_current()
+                       if profiler._oslo_ctx else None)
+        profiler.start(self.name, info=info)
+        response = None
+        stop_info = {}
         try:
-            with profiler.Trace(self.name, info=info):
-                return request.get_response(self.application)
+            response = request.get_response(self.application)
+            return response
+        except BaseException as ex:
+            stop_info = {"etype": reflection.get_class_name(ex),
+                         "message": str(ex)}
+            raise
         finally:
+            # pf9: RequestId sits inside us in keystone and is absent in
+            # glance, so read its ids at stop; without it profiler.stop
+            # falls back to the request's oslo context
+            env = request.environ
+            if env.get("openstack.request_id"):
+                stop_info["openstack"] = {
+                    "request_id": env["openstack.request_id"],
+                    "global_request_id":
+                        env.get("openstack.global_request_id")}
+            if response is not None:
+                stop_info["http"] = {"status_code": response.status_int}
+            profiler.stop(info=stop_info)
             profiler.clean()
+
+    def _always_on_trace_info(self, request):
+        """Build trace_info from an edge-minted traceparent, or None.
+
+        Returns None when always-on is off, when there is no usable
+        traceparent, or when the edge marked the request not-sampled.
+        """
+        if not self._always_on_enabled():
+            return None
+        w3c_trace_id, w3c_parent_id, sampled = extract_w3c_context(
+            request.headers)
+        if not w3c_trace_id or not sampled:
+            return None
+        # hmac_key None is the always-on marker, see _Profiler.__init__
+        return {
+            "hmac_key": None,
+            "base_id": "{}-{}-{}-{}-{}".format(
+                w3c_trace_id[:8], w3c_trace_id[8:12], w3c_trace_id[12:16],
+                w3c_trace_id[16:20], w3c_trace_id[20:]),
+            "parent_id": w3c_parent_id,
+        }
 # pf9 end

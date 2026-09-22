@@ -18,6 +18,8 @@ import hashlib
 import hmac
 import json
 import os
+import re
+import string
 import uuid
 
 from oslo_utils import uuidutils
@@ -186,3 +188,32 @@ def uuid_to_int128(span_uuid):
         # Return a new short id for this
         span_int = uuid_to_int128(uuidutils.generate_uuid())
     return span_int
+
+
+# pf9 start: mask secrets in traced args, kwargs and results (reprs), e.g.
+# nova's admin_password kwarg, before they leave the process. Keys match
+# on an ASCII-lowered copy (same offsets): re's (?i) is ~20x slower
+_SECRET_RE = re.compile(
+    r"""((?:password|passwd|adminpass|admin_pass|new_pass|passphrase|token"""
+    r"""|secret|private_key|credential|auth_key)[\w-]{0,40}\\?['"]?\s*[:=]\s*)"""
+    r"""(\\"(?:[^"\\]|\\[^"])*\\"|'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|[^\s,)}\]{[(]+)""")
+_URL_CRED_RE = re.compile(r"""(://[^:/@\s'"]+:)[^@\s'"]+@""")
+_ASCII_LOWER = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)
+
+
+def redact(text, limit=None):
+    """Mask secret values; limit first truncates (the span attribute cap)."""
+    if not isinstance(text, str):
+        return text
+    text = text[:limit]
+    out, pos = [], 0
+    for m in _SECRET_RE.finditer(text.translate(_ASCII_LOWER)):
+        q = text[m.start(2)]
+        q = q if q in "'\"" else ""
+        out += (text[pos:m.end(1)], q, "***", q)
+        pos = m.end(2)
+    if out:
+        out.append(text[pos:])
+        text = "".join(out)
+    return _URL_CRED_RE.sub(r"\1***@", text)
+# pf9 end

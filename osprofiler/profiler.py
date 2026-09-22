@@ -17,9 +17,13 @@ import collections
 import datetime
 import functools
 import inspect
+import logging
+import re
 import socket
 import threading
+import types
 
+from oslo_utils import importutils
 from oslo_utils import reflection
 from oslo_utils import uuidutils
 
@@ -27,8 +31,71 @@ from osprofiler import _utils as utils
 from osprofiler import notifier
 
 
+_oslo_ctx = importutils.try_import("oslo_context.context")
+
+
 # NOTE(boris-42): Thread safe storage for profiler instances.
 __local_ctx = threading.local()
+
+
+# pf9 start: stamp every log record with the active OTLP trace and span id,
+# in the hex form OpenObserve shows, and "0" (the OTel logging default)
+# when untraced. Text logs carry them through %(color)s, which oslo.log's
+# ContextFormatter defaults to "" when absent, so a format using it stays
+# safe on images without this fork (ColorHandler, unused in the charts,
+# would overwrite it)
+def _install_log_ids():
+    base = logging.getLogRecordFactory()
+    if getattr(base, "_osprofiler", False):
+        return
+    # oslo.log JSONFormatter (the charts' otel_enabled mode) emits only
+    # record.extra, since the oslo.log adapter overwrites extra_keys.
+    # A plain dict, copied per record: oslo.privsep msgpack-serializes log
+    # records to its parent and cannot serialize a mappingproxy
+    untraced = {"otelTraceID": "0", "otelSpanID": "0"}
+
+    def factory(*args, **kwargs):
+        record = base(*args, **kwargs)
+        p = getattr(__local_ctx, "profiler", None)
+        if p is None:
+            record.__dict__.update(untraced)
+            record.extra = dict(untraced)
+            return record
+        # one uuid parse per span, not per record
+        sid = p.get_id()
+        cached = p._log_ids
+        if cached is None or cached[0] is not sid:
+            tid = "%032x" % utils.uuid_to_int128(p.get_base_id())
+            spid = "%016x" % utils.shorten_id(sid)
+            ids = {"otelTraceID": tid, "otelSpanID": spid}
+            ids["color"] = "[trace=%s span=%s] " % (tid, spid)
+            cached = p._log_ids = (sid, ids)
+        record.__dict__.update(cached[1])
+        record.extra = {"otelTraceID": cached[1]["otelTraceID"],
+                        "otelSpanID": cached[1]["otelSpanID"]}
+        return record
+    factory._osprofiler = True
+    logging.setLogRecordFactory(factory)
+
+
+# oslo.middleware's ID_FORMAT
+_REQ_ID_RE = re.compile(r"req-[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-"
+                        r"[a-f0-9]{4}-[a-f0-9]{12}")
+
+
+def _clean_ids(rid, gid, inbound):
+    """Request ids fit to record: server-made, oslo format only."""
+    # glance adopts the inbound X-OpenStack-Request-ID as its own id
+    # (prefixing "req-"), so that id is the caller's, never ours
+    if inbound and rid in (inbound, "req-" + inbound):
+        rid, gid = "", gid or inbound
+    ok = _REQ_ID_RE.fullmatch
+    return {"request_id": rid if rid and ok(rid) else "",
+            "global_request_id": gid if gid and ok(gid) else ""}
+
+
+_install_log_ids()
+# pf9 end
 
 
 def clean():
@@ -68,6 +135,17 @@ def get():
     :returns: Profiler instance or None if profiler wasn't inited.
     """
     return getattr(__local_ctx, "profiler", None)
+
+
+def is_always_on():
+    """True when the current thread's trace was started without a signing key.
+
+    Always-on traces come from an edge-minted W3C traceparent rather than a
+    signed header, and they deliberately skip SQL spans. Returns False when
+    there is no profiler at all, so callers can use it as a plain guard.
+    """
+    p = get()
+    return p is not None and getattr(p, "always_on", False)
 
 
 def start(name, info=None):
@@ -355,11 +433,27 @@ class _Profiler:
 
     def __init__(self, hmac_key, base_id=None, parent_id=None):
         self.hmac_key = hmac_key
+        # pf9: a trace started from an edge-minted W3C traceparent carries no
+        # signing key, so `hmac_key is None` IS the always-on marker. It is the
+        # only mode field that already crosses RPC, because every service's
+        # ProfilerRequestContextSerializer sends {"hmac_key", "base_id",
+        # "parent_id"} and calls profiler.init(**trace_info) on the far side.
+        # So the mode reaches nova-compute and cinder-volume with no change to
+        # nova, cinder, glance or neutron. Deliberately not a sentinel string:
+        # any truthy value could reach utils.signed_pack and become a forgeable
+        # signing key.
+        self.always_on = hmac_key is None
         if not base_id:
             base_id = str(uuidutils.generate_uuid())
         self._trace_stack = collections.deque([base_id, parent_id or base_id])
         self._name = collections.deque()
         self._host = socket.gethostname()
+        # pf9: web.py sets this to the (stale, reused thread) context
+        # current at request start; stop() must not use it
+        self._ctx0 = None
+        self._log_ids = None
+        # pf9: inbound X-OpenStack-Request-ID, set by web.py
+        self.inbound_request_id = None
 
     def get_shorten_id(self, uuid_id):
         """Return shorten id of a uuid that will be used in OpenTracing drivers
@@ -414,7 +508,21 @@ class _Profiler:
         """
         info = info or {}
         info["host"] = self._host
-        self._notify("%s-stop" % self._name.pop(), info)
+        name = self._name.pop()
+        # pf9: the request ids oslo.log prints, as span attributes; db spans
+        # skip it since their parent span already carries it
+        if name != "db":
+            ids = info.get("openstack")
+            if ids is None and _oslo_ctx:
+                ctx = _oslo_ctx.get_current()
+                if ctx is not None and ctx is not self._ctx0:
+                    ids = {"request_id": ctx.request_id,
+                           "global_request_id": ctx.global_request_id}
+            if ids is not None:
+                info["openstack"] = _clean_ids(
+                    ids.get("request_id"), ids.get("global_request_id"),
+                    self.inbound_request_id)
+        self._notify("%s-stop" % name, info)
         self._trace_stack.pop()
 
     def _notify(self, name, info):

@@ -60,10 +60,27 @@ def wrap_session(sqlalchemy, sess):
         yield s
 
 
+def _skip_sql():
+    """True when the current trace must not record SQL spans.
+
+    Always-on traces skip SQL because the per-query latency is not worth paying
+    on every request. Signed traces keep it.
+
+    MUST gate all three listeners, never just the before-hook: there is one
+    start (_before_cursor_execute) and two stops (_after_cursor_execute and
+    handle_error). Gating only the start desynchronises the span stack, so the
+    first query's stop pops the WSGI span and the second raises IndexError out
+    of profiler.stop() into the request. See precondition 6.
+    """
+    return profiler.is_always_on()
+
+
 def _before_cursor_execute(name):
     """Add listener that will send trace info before query is executed."""
 
     def handler(conn, cursor, statement, params, context, executemany):
+        if _skip_sql():
+            return
         info = {"db": {
             "statement": statement,
             "params": params}
@@ -82,6 +99,8 @@ def _after_cursor_execute(hide_result=True):
     """
 
     def handler(conn, cursor, statement, params, context, executemany):
+        if _skip_sql():
+            return
         if not hide_result:
             # Add SQL result to trace info in *-stop phase
             info = {
@@ -98,6 +117,8 @@ def _after_cursor_execute(hide_result=True):
 
 def handle_error(exception_context):
     """Handle SQLAlchemy errors"""
+    if _skip_sql():
+        return
     exception_class_name = reflection.get_class_name(
         exception_context.original_exception)
     original_exception = str(exception_context.original_exception)
