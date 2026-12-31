@@ -106,3 +106,24 @@ class RpcTestCase(test.TestCase):
             self.payloads.clear()
             self._dispatch(ctxt, effect)
             self.assertEqual(failed, "etype" in self.payloads[1]["info"])
+
+
+class MethodNameTestCase(test.TestCase):
+
+    def test_names(self):
+        for expected, message in (
+                ("ping", {"method": "ping", "args": {"x": 1}}),
+                ("ping", {"method": "ping"}),
+                ("Service.get_by_host",
+                 {"method": "object_class_action_versions",
+                  "args": {"objname": "Service", "objmethod": "get_by_host",
+                           "args": ["secret"]}}),
+                ("Instance.save",
+                 {"method": "object_action",
+                  "args": {"objinst": {"nova_object.name": "Instance",
+                                       "nova_object.data": {"a": "secret"}},
+                           "objmethod": "save"}}),
+                ("object_action.save",
+                 {"method": "object_action",
+                  "args": {"objinst": object(), "objmethod": "save"}})):
+            self.assertEqual(expected, rpc._method(message))

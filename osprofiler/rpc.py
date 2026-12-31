@@ -51,6 +51,22 @@ def _span(name, **attributes):
         profiler.stop(info=info)
 
 
+def _method(message):
+    """The method called, or the object's own method behind object_action.
+
+    nova-compute has no database access and sends nearly everything it reads
+    or saves through object_action and object_class_action_versions, so those
+    two names alone make different calls look like one repeated call.
+    """
+    method, args = message.get("method"), message.get("args")
+    if isinstance(args, dict) and args.get("objmethod"):
+        name, inst = args.get("objname"), args.get("objinst")
+        if name is None and isinstance(inst, dict):
+            name = inst.get("nova_object.name")
+        return "%s.%s" % (name or method, args["objmethod"])
+    return method
+
+
 def _send(self, target, ctxt, message, *args, **kwargs):
     """Transport._send, with a span for an automatic trace."""
     p = profiler.get()
@@ -60,7 +76,7 @@ def _send(self, target, ctxt, message, *args, **kwargs):
     # osprofiler takes it for a signed trace and records every SQL query, so
     # an automatic trace travels as a traceparent only.
     ctxt = {k: v for k, v in ctxt.items() if k != "trace_info"}
-    with _span("rpc.send", method=message.get("method"), topic=target.topic,
+    with _span("rpc.send", method=_method(message), topic=target.topic,
                server=target.server):
         ctxt.update(web.get_trace_id_headers())
         return _SEND(self, target, ctxt, message, *args, **kwargs)
@@ -82,7 +98,7 @@ def _dispatch(self, incoming):
 
         profiler.init(None, base_id=str(uuid.UUID(base_id)),
                       parent_id=parent_id)
-        with _span("rpc.receive", method=incoming.message.get("method")):
+        with _span("rpc.receive", method=_method(incoming.message)):
             return _DISPATCH(self, incoming)
     finally:
         profiler.clean()
