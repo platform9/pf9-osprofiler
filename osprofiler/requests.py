@@ -15,6 +15,8 @@
 import logging as log
 from urllib import parse as parser
 
+from oslo_utils import reflection
+
 from osprofiler import profiler
 from osprofiler import web
 
@@ -54,7 +56,13 @@ else:
         request.headers.update(
             web.get_trace_id_headers())
 
-        response = _FUNC(self, request, *args, **kwargs)
+        try:
+            response = _FUNC(self, request, *args, **kwargs)
+        except Exception as ex:
+            # pf9: without this stop the caller's own span never closes
+            profiler.stop(info={"etype": reflection.get_class_name(ex),
+                                "message": str(ex)})
+            raise
 
         profiler.stop(info={"requests": {
             "status_code": response.status_code}})

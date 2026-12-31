@@ -13,10 +13,11 @@
 #    License for the specific language governing permissions and limitations
 #    under the License.
 
-import contextlib
 from unittest import mock
 
+import sqlalchemy as sa
 
+from osprofiler import notifier
 from osprofiler import profiler
 from osprofiler import sqlalchemy
 from osprofiler.tests import test
@@ -46,115 +47,13 @@ class SqlalchemyTracingTestCase(test.TestCase):
         handler = sqlalchemy._after_cursor_execute(hide_result=False)
         cursor = mock.MagicMock()
         cursor._rows = (1,)
-        handler(1, cursor, 2, 3, 4, 5)
+        handler(mock.MagicMock(), cursor, 2, 3, 4, 5)
         info = {
             "db": {
                 "result": str(cursor._rows)
             }
         }
         mock_profiler.stop.assert_called_once_with(info=info)
-
-    @mock.patch("osprofiler.sqlalchemy.profiler")
-    def test_handle_error(self, mock_profiler):
-        mock_profiler.is_always_on.return_value = False
-        original_exception = Exception("error")
-        chained_exception = Exception("error and the reason")
-
-        sqlalchemy_exception_ctx = mock.MagicMock()
-        sqlalchemy_exception_ctx.original_exception = original_exception
-        sqlalchemy_exception_ctx.chained_exception = chained_exception
-
-        sqlalchemy.handle_error(sqlalchemy_exception_ctx)
-        expected_info = {
-            "etype": "Exception",
-            "message": "error",
-            "db": {
-                "original_exception": str(original_exception),
-                "chained_exception": str(chained_exception),
-            }
-        }
-        mock_profiler.stop.assert_called_once_with(info=expected_info)
-
-    @mock.patch("osprofiler.sqlalchemy.handle_error")
-    @mock.patch("osprofiler.sqlalchemy._before_cursor_execute")
-    @mock.patch("osprofiler.sqlalchemy._after_cursor_execute")
-    def test_add_tracing(self, mock_after_exc, mock_before_exc,
-                         mock_handle_error):
-        sa = mock.MagicMock()
-        engine = mock.MagicMock()
-
-        mock_before_exc.return_value = "before"
-        mock_after_exc.return_value = "after"
-
-        sqlalchemy.add_tracing(sa, engine, "sql")
-
-        mock_before_exc.assert_called_once_with("sql")
-        # Default set hide_result=True
-        mock_after_exc.assert_called_once_with(hide_result=True)
-        expected_calls = [
-            mock.call(engine, "before_cursor_execute", "before"),
-            mock.call(engine, "after_cursor_execute", "after"),
-            mock.call(engine, "handle_error", mock_handle_error),
-        ]
-        self.assertEqual(sa.event.listen.call_args_list, expected_calls)
-
-    @mock.patch("osprofiler.sqlalchemy.handle_error")
-    @mock.patch("osprofiler.sqlalchemy._before_cursor_execute")
-    @mock.patch("osprofiler.sqlalchemy._after_cursor_execute")
-    def test_wrap_session(self, mock_after_exc, mock_before_exc,
-                          mock_handle_error):
-        sa = mock.MagicMock()
-
-        @contextlib.contextmanager
-        def _session():
-            session = mock.MagicMock()
-            # current engine object stored within the session
-            session.bind = mock.MagicMock()
-            session.bind.traced = None
-            yield session
-
-        mock_before_exc.return_value = "before"
-        mock_after_exc.return_value = "after"
-
-        session = sqlalchemy.wrap_session(sa, _session())
-
-        with session as sess:
-            pass
-
-        mock_before_exc.assert_called_once_with("db")
-        # Default set hide_result=True
-        mock_after_exc.assert_called_once_with(hide_result=True)
-        expected_calls = [
-            mock.call(sess.bind, "before_cursor_execute", "before"),
-            mock.call(sess.bind, "after_cursor_execute", "after"),
-            mock.call(sess.bind, "handle_error", mock_handle_error),
-        ]
-
-        self.assertEqual(sa.event.listen.call_args_list, expected_calls)
-
-    @mock.patch("osprofiler.sqlalchemy.handle_error")
-    @mock.patch("osprofiler.sqlalchemy._before_cursor_execute")
-    @mock.patch("osprofiler.sqlalchemy._after_cursor_execute")
-    @mock.patch("osprofiler.profiler")
-    def test_with_sql_result(self, mock_profiler, mock_after_exc,
-                             mock_before_exc, mock_handle_error):
-        sa = mock.MagicMock()
-        engine = mock.MagicMock()
-
-        mock_before_exc.return_value = "before"
-        mock_after_exc.return_value = "after"
-
-        sqlalchemy.add_tracing(sa, engine, "sql", hide_result=False)
-
-        mock_before_exc.assert_called_once_with("sql")
-        # Default set hide_result=True
-        mock_after_exc.assert_called_once_with(hide_result=False)
-        expected_calls = [
-            mock.call(engine, "before_cursor_execute", "before"),
-            mock.call(engine, "after_cursor_execute", "after"),
-            mock.call(engine, "handle_error", mock_handle_error),
-        ]
-        self.assertEqual(sa.event.listen.call_args_list, expected_calls)
 
     @mock.patch("osprofiler.sqlalchemy._before_cursor_execute")
     @mock.patch("osprofiler.sqlalchemy._after_cursor_execute")
@@ -171,6 +70,78 @@ class SqlalchemyTracingTestCase(test.TestCase):
         sqlalchemy.add_tracing(sa, engine, "sql")
         self.assertTrue(mock_after_exc.called)
         self.assertTrue(mock_before_exc.called)
+
+
+class EngineTestCase(test.TestCase):
+    """The listeners on a real engine."""
+
+    def setUp(self):
+        super().setUp()
+        profiler.clean()
+        self.addCleanup(profiler.clean)
+        self.engine = sa.create_engine("sqlite://",
+                                       poolclass=sa.pool.StaticPool)
+        with self.engine.begin() as conn:
+            conn.execute(sa.text("create table t (id integer primary key)"))
+        sqlalchemy.add_tracing(sa, self.engine, "db")
+        self.payloads = []
+        notifier.set(self.payloads.append)
+        self.addCleanup(notifier.set, notifier._noop_notifier)
+
+    def _run(self, *statements):
+        self.payloads.clear()
+        with self.engine.connect() as conn:
+            for statement in statements:
+                conn.execute(sa.text(statement))
+        return [p["name"] for p in self.payloads]
+
+    def test_signed_trace_records_each_query_once(self):
+        profiler.init("key")
+        self.assertEqual(["db-start", "db-stop"] * 2,
+                         self._run("select 1", "select 2"))
+
+    def test_untraced_and_automatic_requests_get_no_listener(self):
+        with mock.patch.object(sqlalchemy, "_skip_sql",
+                               wraps=sqlalchemy._skip_sql) as skip:
+            self.assertEqual([], self._run("select 1"))
+            skip.assert_not_called()
+            profiler.init(None)
+            self.assertEqual([], self._run("select 1", "select 2"))
+            # asked once for the connection and never per query
+            self.assertEqual(1, skip.call_count)
+
+    def test_a_reused_connection_does_not_keep_the_listeners(self):
+        profiler.init("key")
+        self._run("select 1")
+        profiler.clean()
+        self.assertEqual([], self._run("select 1"))
+
+    def test_failed_query_keeps_its_own_error(self):
+        profiler.init("key")
+        self.assertRaises(sa.exc.OperationalError, self._run, "select nope")
+        self.assertEqual(["db-start", "db-stop"],
+                         [p["name"] for p in self.payloads])
+        self.assertIn("nope", self.payloads[1]["info"]["message"])
+        self.assertEqual([], list(profiler.get()._name))
+
+    def test_error_before_the_query_starts_closes_no_span(self):
+        profiler.init("key")
+        profiler.start("wsgi")
+        with self.engine.connect() as conn:
+            self.assertRaises(
+                sa.exc.StatementError, conn.execute,
+                sa.text("select :a"), {"b": 1})
+        self.assertEqual(["wsgi"], list(profiler.get()._name))
+
+    def test_wrap_session_adds_the_listeners_once(self):
+        from sqlalchemy import orm
+        profiler.init("key")
+        engine = sa.create_engine("sqlite://")
+        for _ in range(2):
+            self.payloads.clear()
+            with sqlalchemy.wrap_session(sa, orm.Session(engine)) as session:
+                session.execute(sa.text("select 1"))
+            self.assertEqual(2, len(self.payloads))
 
 
 class AlwaysOnSqlExclusionTestCase(test.TestCase):

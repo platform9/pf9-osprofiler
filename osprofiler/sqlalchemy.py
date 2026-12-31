@@ -41,14 +41,24 @@ def enable():
 def add_tracing(sqlalchemy, engine, name, hide_result=True):
     """Add tracing to all sqlalchemy calls."""
 
-    if not _DISABLED:
-        sqlalchemy.event.listen(engine, "before_cursor_execute",
-                                _before_cursor_execute(name))
-        sqlalchemy.event.listen(
-            engine, "after_cursor_execute",
-            _after_cursor_execute(hide_result=hide_result)
-        )
-        sqlalchemy.event.listen(engine, "handle_error", handle_error)
+    if _DISABLED:
+        return
+    # pf9 start: listen per connection and only for a signed trace, so that
+    # untraced and automatically traced requests pay nothing per query
+    before = _before_cursor_execute(name)
+    after = _after_cursor_execute(hide_result=hide_result)
+
+    def on_connect(conn, *branch):
+        # SQLAlchemy 1.4 also reports branches, which share conn's listeners
+        if any(branch) or profiler.get() is None or _skip_sql():
+            return
+        sqlalchemy.event.listen(conn, "before_cursor_execute", before)
+        sqlalchemy.event.listen(conn, "after_cursor_execute", after)
+
+    sqlalchemy.event.listen(engine, "engine_connect", on_connect)
+    # SQLAlchemy 2.0 allows this one on an engine only. It runs only on errors.
+    sqlalchemy.event.listen(engine, "handle_error", handle_error)
+    # pf9 end
 
 
 @contextlib.contextmanager
@@ -86,6 +96,8 @@ def _before_cursor_execute(name):
             "params": params}
         }
         profiler.start(name, info=info)
+        # pf9: the profiler whose span this query has open, see handle_error
+        conn._osprofiler = profiler.get()
 
     return handler
 
@@ -101,6 +113,7 @@ def _after_cursor_execute(hide_result=True):
     def handler(conn, cursor, statement, params, context, executemany):
         if _skip_sql():
             return
+        conn._osprofiler = None
         if not hide_result:
             # Add SQL result to trace info in *-stop phase
             info = {
@@ -117,8 +130,14 @@ def _after_cursor_execute(hide_result=True):
 
 def handle_error(exception_context):
     """Handle SQLAlchemy errors"""
-    if _skip_sql():
+    # pf9: SQLAlchemy also reports errors from before a query starts, such as a
+    # bad parameter or a lost connection. Those have no span of their own, and
+    # a stop would close the caller's.
+    conn = exception_context.connection
+    p = getattr(conn, "_osprofiler", None)
+    if p is None or p is not profiler.get():
         return
+    conn._osprofiler = None
     exception_class_name = reflection.get_class_name(
         exception_context.original_exception)
     original_exception = str(exception_context.original_exception)
