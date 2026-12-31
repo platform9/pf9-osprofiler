@@ -12,24 +12,68 @@
 #    License for the specific language governing permissions and limitations
 #    under the License.
 
-import collections
+import atexit
+from http import client
 import logging
 import os
+import re
 import socket
 import time
+import types
 from urllib import parse as parser
 
 from oslo_config import cfg
 from oslo_serialization import jsonutils
+from oslo_utils import importutils
 
 from osprofiler import _utils as utils
 from osprofiler.drivers import base
 from osprofiler import exc
 
+patcher = importutils.try_import("eventlet.patcher")
+
 LOG = logging.getLogger(__name__)
+
+# pf9: ids in a URL path, so that span names stay low cardinality
+_ID_RE = re.compile(r"(?<=/)(?:[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}"
+                    r"|[0-9a-f]{64}|[0-9a-f]{32}|\d+)(?=/|$)")
 
 # pf9: bind addresses and placeholders that identify no particular instance
 _UNSPECIFIED_HOSTS = frozenset(("0.0.0.0", "::", "127.0.0.1", "localhost"))
+
+
+# pf9 start: nova-api patches eventlet and runs under uWSGI, which calls the
+# application directly and never runs eventlet's loop. A green exporting thread
+# would then run only while some request waits for I/O, so give the exporter a
+# real thread and a real socket there.
+def _is_green_uwsgi():
+    return bool(importutils.try_import("uwsgi") and patcher
+                and patcher.is_monkey_patched("thread"))
+
+
+class _PlainSession:
+    """The part of requests.Session the exporter uses, on a real socket."""
+
+    def __init__(self):
+        self.headers = {}
+
+    def post(self, url, data, timeout, **kwargs):
+        url = parser.urlparse(url)
+        conn = client.HTTPConnection(url.hostname, url.port, timeout=timeout)
+        conn._create_connection = patcher.original("socket").create_connection
+        try:
+            conn.request("POST", url.path, data, self.headers)
+            response = conn.getresponse()
+            text = response.read()
+        finally:
+            conn.close()
+        return types.SimpleNamespace(
+            ok=response.status < 400, status_code=response.status,
+            reason=response.reason, text=text)
+
+    def close(self):
+        pass
+# pf9 end
 
 
 def _env_resource_attributes():
@@ -49,177 +93,17 @@ def _env_resource_attributes():
     return out
 
 
-# pf9 start: real OS thread even when eventlet has patched threading
-try:
-    from eventlet import patcher
-    _threading = patcher.original("threading")
-    _time = patcher.original("time")
-except ImportError:
-    import threading as _threading
-    _time = time
-# pf9 end
-
-
-# pf9 start
-# the export thread must never log, stdlib logging locks are green here
-_SILENCED_LOGGERS = (
-    "grpc._channel",
-    "grpc._common",
-    "grpc._cython.cygrpc",
-    "opentelemetry.exporter.otlp.proto.common._internal",
-    "opentelemetry.exporter.otlp.proto.grpc.exporter",
-    "opentelemetry.util.re",
-)
-
-
-class _NativeExportProcessor(object):
-    """Queue spans and export them from one native thread per process.
-
-    on_end is a bounded deque append, so a slow or hung collector never
-    blocks the traced greenthread or the eventlet hub. The worker and its
-    exporter start lazily per pid, so forked workers (oslo.service
-    ProcessLauncher resets the hub in each child) get their own.
-    Queued spans are lost when a ProcessLauncher child exits via os._exit.
-    """
-
-    def __init__(self, make_exporter, max_queue=2048, batch_size=128,
-                 max_bytes=1 << 20, interval=0.2, rebuild_after=3,
-                 report_interval=60):
-        self._make_exporter = make_exporter
-        self._max_queue = max_queue
-        self._batch_size = batch_size
-        self._max_bytes = max_bytes
-        self._interval = interval
-        self._rebuild_after = rebuild_after
-        self._report_interval = report_interval
-        self._queue = collections.deque()
-        self._pid = None
-        self._wake = None
-        self._busy = False
-        self._done = False
-        self.exported = self.failed = self.dropped = 0
-        self._reported = (0, 0)
-        self._next_report = 0
-
-    def on_start(self, span, parent_context=None):
-        pass
-
-    def _on_ending(self, span):
-        # opentelemetry-sdk 1.44 added this hook and calls it unconditionally
-        # on every processor from Span.end(). Declared explicitly rather than
-        # inherited from sdk.trace.SpanProcessor, because this class is defined
-        # at import time and osprofiler must still import with no opentelemetry
-        # installed. Not needed on 1.30 or 1.33, which is what the hosts and
-        # the DU images run today, so this is purely forward compatibility.
-        pass
-
-    def on_end(self, span):
-        if self._pid != os.getpid():
-            self._pid = os.getpid()
-            self._queue.clear()
-            self._busy = self._done = False
-            self.exported = self.failed = self.dropped = 0
-            self._reported = (0, 0)
-            self._wake = _threading.Event()
-            _threading.Thread(target=self._run, daemon=True,
-                              name="osprofiler-otlp-export").start()
-        if len(self._queue) >= self._max_queue:
-            self.dropped += 1
-        else:
-            self._queue.append(span)
-            if (len(self._queue) >= self._batch_size and
-                    not self._wake.is_set()):
-                self._wake.set()
-        self._report()
-
-    def _report(self):
-        # greenthread side, warns at most once per interval on new losses
-        now = _time.monotonic()
-        if now < self._next_report:
-            return
-        self._next_report = now + self._report_interval
-        if (self.failed, self.dropped) != self._reported:
-            self._reported = (self.failed, self.dropped)
-            LOG.warning("OTLP export: %d spans exported, %d failed, "
-                        "%d dropped", self.exported, self.failed,
-                        self.dropped)
-
-    def _run(self):
-        # no LOG calls in here, failures are counted and _report logs them
-        exporter = None
-        failures = 0
-        try:
-            while not self._done:
-                self._wake.wait(self._interval)
-                self._wake.clear()
-                while self._queue:
-                    self._busy = True
-                    batch = [self._queue.popleft() for _ in
-                             range(min(self._batch_size, len(self._queue)))]
-                    try:
-                        if exporter is None:
-                            exporter = self._make_exporter()
-                        self._send(exporter, batch)
-                        self.exported += len(batch)
-                        failures = 0
-                    except BaseException:
-                        self.failed += len(batch)
-                        failures += 1
-                        # a channel that saw the collector restart can wedge
-                        if failures % self._rebuild_after == 0:
-                            exporter = None
-                        break
-                    finally:
-                        self._busy = False
-                if failures:
-                    # back off, a dead collector fails fast
-                    _time.sleep(self._interval * 2 ** min(failures, 5))
-        finally:
-            # let the next on_end start a fresh worker if this one died
-            if not self._done:
-                self._pid = None
-
-    def _send(self, exporter, batch):
-        request = exporter._translate_data(batch)
-        if len(batch) > 1 and request.ByteSize() > self._max_bytes:
-            half = len(batch) // 2
-            self._send(exporter, batch[:half])
-            self._send(exporter, batch[half:])
-            return
-        # one bounded attempt, the exporter's _export retries for about 63 s
-        exporter._client.Export(request=request, metadata=exporter._headers,
-                                timeout=exporter._timeout)
-
-    def force_flush(self, timeout_millis=30000):
-        if self._pid != os.getpid():
-            return True
-        self._wake.set()
-        deadline = time.monotonic() + timeout_millis / 1000.0
-        while (self._queue or self._busy) and time.monotonic() < deadline:
-            time.sleep(0.05)
-        return not (self._queue or self._busy)
-
-    def shutdown(self):
-        self.force_flush(2000)
-        self._done = True
-        if self._wake is not None:
-            self._wake.set()
-# pf9 end
-
-
 def _flatten_value(value):
-    """One span attribute value, in the shape the rbac consumers expect.
+    """One span attribute value, or None to leave the attribute out.
 
-    Lists join with commas rather than becoming a JSON array, and None is
-    dropped rather than becoming the string "null". That is the formatting
-    the dynamic-roles work (e013127) shipped and that the running DU pods
-    already emit, so keeping it means no rbac.* value in OpenObserve changes
-    shape when this generic flattener replaces the rbac-specific one.
+    A list of strings stays a list, which is how the rbac.* attributes of
+    PCD-10922 are already stored.
     """
     if value is None:
         return None
-    if isinstance(value, (list, tuple)):
-        return ",".join(str(v) for v in value)
+    if (isinstance(value, (list, tuple))
+            and all(isinstance(v, str) for v in value)):
+        return value
     if isinstance(value, (str, int, float, bool)):
         return value
     return jsonutils.dumps(value)
@@ -233,10 +117,6 @@ def _flatten_namespace_tags(info, skip):
     tags["rbac.scope.project_id"]. Namespaces in skip and non-dict values are
     ignored, so this stays generic across any future instrumentation without
     further driver edits.
-
-    This supersedes the rbac-specific _flatten_rbac from e013127: same hook
-    position in create_span_tags, same output for an rbac payload, but it
-    covers every namespace instead of just that one.
     """
     tags = {}
     for key, value in info.items():
@@ -265,21 +145,11 @@ class OTLP(base.Driver):
                          service=service, host=host,
                          conf=conf, **kwargs)
         try:
+            from opentelemetry.exporter.otlp.proto.http import trace_exporter
+            from opentelemetry.sdk import resources
+            from opentelemetry.sdk import trace as trace_sdk
+            from opentelemetry.sdk.trace import export
             from opentelemetry import trace as trace_api
-            # pf9 start: Use gRPC exporter, exported off the eventlet hub
-            from opentelemetry.exporter.otlp.proto.grpc.trace_exporter import OTLPSpanExporter  # noqa
-            from opentelemetry.sdk.resources import Resource
-            from opentelemetry.sdk.trace import SpanLimits
-            from opentelemetry.sdk.trace import TracerProvider
-            # pf9 end
-            # pf9 start: import and silence here, never in the export thread
-            from grpc import _channel  # noqa
-            from grpc import _observability
-            for name in _SILENCED_LOGGERS:
-                logging.getLogger(name).disabled = True
-            # native lock so other grpc users can share this process
-            _observability._plugin_lock = _threading.RLock()
-            # pf9 end
 
             self.trace_api = trace_api
         except ImportError:
@@ -316,35 +186,57 @@ class OTLP(base.Driver):
         # and it was observed dropping attributes under load.
         attributes = dict(_env_resource_attributes())
         attributes.update({"service.name": service_name, "host.name": host})
-        resource = Resource(attributes=attributes)
+        resource = resources.Resource(attributes=attributes)
         # pf9 end
 
-        # pf9 start: gRPC endpoint format host:port
-        parsed_url = parser.urlparse(connection_str)
-        endpoint = "{}:{}".format(
-            parsed_url.hostname or "localhost",
-            parsed_url.port or 4317)
-        # pf9 end
+        # pf9 start: OTLP over HTTP through the standard batch processor. The
+        # gRPC exporter blocks the whole eventlet hub while a collector hangs,
+        # HTTP blocks only the exporting greenthread. 4317 is the gRPC port,
+        # which deployed configuration still names, so use its HTTP sibling.
+        url = parser.urlparse(connection_str)
+        port = 4318 if url.port in (None, 4317) else url.port
+        self.endpoint = "http://{}:{}{}/v1/traces".format(
+            url.hostname or "localhost", port, url.path.rstrip("/"))
 
-        # pf9 start: cap span and event string attributes at 4 KB
-        self.trace_api.set_tracer_provider(TracerProvider(
-            resource=resource,
-            span_limits=SpanLimits(max_attribute_length=4096)))
-        # pf9 end
-        self.tracer = self.trace_api.get_tracer(__name__)
+        # The exporting thread must not log: with real threads (below) it would
+        # share eventlet's logging locks, which work within one thread only.
+        # It leaves its error here for _report() instead.
+        self._export_error = None
+        self._next_report = 0
+        for module in (export, trace_exporter):
+            logging.getLogger(module.__name__).disabled = True
 
-        # pf9 start: Use gRPC exporter from a native export thread
-        self.processor = _NativeExportProcessor(
-            lambda: OTLPSpanExporter(endpoint=endpoint, insecure=True,
-                                     timeout=2))
-        if os.environ.get("GRPC_ENABLE_FORK_SUPPORT", "").lower() in (
-                "1", "true", "yes"):
-            # gRPC fork support hangs forked children
-            LOG.warning("GRPC_ENABLE_FORK_SUPPORT is set, OTLP export "
-                        "disabled")
-        else:
-            self.trace_api.get_tracer_provider().add_span_processor(
-                self.processor)
+        class Exporter(trace_exporter.OTLPSpanExporter):
+            def export(exporter, spans):
+                try:
+                    result = super().export(spans)
+                    if result is not export.SpanExportResult.SUCCESS:
+                        self._export_error = "refused by the collector"
+                except Exception as ex:
+                    result = export.SpanExportResult.FAILURE
+                    self._export_error = type(ex).__name__
+                return result
+
+        def make_provider():
+            # string attributes are capped at 4 KB. Our atexit handler flushes
+            # for 2 s, the SDK's would wait for a dead collector's retries.
+            return trace_sdk.TracerProvider(
+                resource=resource, shutdown_on_exit=False,
+                span_limits=trace_sdk.SpanLimits(max_attribute_length=4096))
+
+        self._make_provider = make_provider
+        session = None
+        if _is_green_uwsgi():
+            export.threading = patcher.original("threading")
+            session = _PlainSession()
+        self._make_processor = lambda: export.BatchSpanProcessor(
+            Exporter(endpoint=self.endpoint, timeout=2, session=session),
+            # Encoding a batch blocks an eventlet service, so keep it well
+            # under the default of 512 spans.
+            max_export_batch_size=128)
+        self._pid = None
+        self.processor = None
+        atexit.register(self._flush)
         # pf9 end
 
         # pf9 start: keyed by trace_id (not a LIFO stack) so concurrent
@@ -352,6 +244,34 @@ class OTLP(base.Driver):
         # each other's spans
         self.spans = {}
         # pf9 end
+
+    # pf9 start: a batch processor's worker thread does not survive a fork, and
+    # under eventlet it belongs to the event loop of the process that made it,
+    # so each process builds its own on its first span
+    def _get_tracer(self):
+        if self._pid != os.getpid():
+            provider = self._make_provider()
+            self.tracer = provider.get_tracer(__name__)
+            self._pid = os.getpid()
+            self.spans = {}
+            # last, because starting its thread can switch greenthreads
+            self.processor = self._make_processor()
+            provider.add_span_processor(self.processor)
+        return self.tracer
+
+    def _report(self):
+        """Log a failing collector, once a minute."""
+        now = time.monotonic()
+        if self._export_error and now >= self._next_report:
+            self._next_report = now + 60
+            LOG.warning("OTLP export to %s failed, spans are being lost: %s",
+                        self.endpoint, self._export_error)
+            self._export_error = None
+
+    def _flush(self):
+        if self.processor and self._pid == os.getpid():
+            self.processor.force_flush(2000)
+    # pf9 end
 
     def _get_service_name(self, conf, project, service):
         prefix = conf.profiler_otlp.service_name_prefix
@@ -366,6 +286,11 @@ class OTLP(base.Driver):
     def _kind(self, name):
         if "wsgi" in name:
             return self.trace_api.SpanKind.SERVER
+        # pf9: automatic RPC spans, see osprofiler/rpc.py
+        elif name == "rpc.send-start":
+            return self.trace_api.SpanKind.PRODUCER
+        elif name == "rpc.receive-start":
+            return self.trace_api.SpanKind.CONSUMER
         elif ("db" in name or "http" in name or "api" in name):
             return self.trace_api.SpanKind.CLIENT
         return self.trace_api.SpanKind.INTERNAL
@@ -373,17 +298,22 @@ class OTLP(base.Driver):
     def _name(self, payload):
         info = payload["info"]
         if info.get("request"):
-            return "WSGI_{}_{}".format(
-                info["request"]["method"], info["request"]["path"])
+            return "{} {}".format(
+                info["request"]["method"],
+                _ID_RE.sub("{id}", info["request"]["path"]))
         elif info.get("db"):
             return "SQL_{}".format(
                 info["db"]["statement"].split(' ', 1)[0].upper())
         elif info.get("requests"):
-            return "REQUESTS_{}_{}".format(
+            return "{} {}".format(
                 info["requests"]["method"], info["requests"]["hostname"])
+        elif info.get("rpc"):
+            return "{} {}".format(payload["name"][:-len("-start")],
+                                  info["rpc"]["method"])
         return payload["name"][:-len("-start")]
 
     def notify(self, payload):
+        self._report()
         if payload["name"].endswith("start"):
             # pf9: Detect root span
             if payload["base_id"] == payload["parent_id"]:
@@ -399,7 +329,7 @@ class OTLP(base.Driver):
                     self.trace_api.NonRecordingSpan(parent))
             # pf9 end
 
-            span = self.tracer.start_span(
+            span = self._get_tracer().start_span(
                 name=self._name(payload),
                 kind=self._kind(payload['name']),
                 attributes=self.create_span_tags(payload),
@@ -426,31 +356,36 @@ class OTLP(base.Driver):
 
             # Store result of db call and function call
             for call in ("db", "function"):
-                if payload.get("info", {}).get(call):
-                    span.set_attribute("result", utils.redact(
-                        payload["info"][call]["result"], 4096))
+                # pf9: a failed query has no result, and raising here would
+                # replace the database error the service has to see
+                result = payload["info"].get(call, {}).get("result")
+                if result:
+                    span.set_attribute("result", utils.redact(result, 4096))
             # Store result of requests
-            if payload.get("info", {}).get("requests"):
+            if payload["info"].get("requests"):
                 span.set_attribute(
                     "status_code", payload["info"]["requests"]["status_code"])
             # pf9 start: a policy decision (or other data) is only known at
             # stop time, so merge any remaining namespaces here too
             stop_tags = _flatten_namespace_tags(
-                payload.get("info", {}),
+                payload["info"],
                 skip=("db", "function", "requests", "etype", "message",
                       "host"))
             for tag_key, tag_value in stop_tags.items():
                 span.set_attribute(tag_key, tag_value)
             # pf9 end
             # pf9 start: Set span status and error info
-            if payload["info"].get("etype"):
+            info = payload["info"]
+            code = info.get("http", {}).get("status_code", 0)
+            if info.get("etype") or code >= 500:
                 # status description has no SDK limit
-                msg = payload["info"]["message"][:4096]
+                msg = utils.redact(str(info.get("message") or (
+                    "HTTP %s" % code if code else info["etype"])), 4096)
                 span.set_attribute("error", True)
                 span.set_status(self.trace_api.Status(
                     self.trace_api.StatusCode.ERROR, msg))
                 span.add_event("log", {
-                    "error.kind": payload["info"]["etype"],
+                    "error.kind": info.get("etype") or "http",
                     "message": msg})
             else:
                 span.set_status(self.trace_api.Status(
@@ -477,21 +412,24 @@ class OTLP(base.Driver):
         """
         tags = {}
         info = payload["info"]
+        # pf9: on every span, so a sampler can decide before the root arrives
+        tags.update(payload.get("tags") or {})
 
         if info.get("db"):
             # DB calls
             tags["db.statement"] = info["db"]["statement"]
-            tags["db.params"] = jsonutils.dumps(info["db"]["params"])
+            tags["db.params"] = utils.redact(
+                jsonutils.dumps(info["db"]["params"]), 4096)
         elif info.get("request"):
             # WSGI call
             tags["http.path"] = info["request"]["path"]
-            tags["http.query"] = info["request"]["query"]
+            tags["http.query"] = utils.redact(info["request"]["query"], 4096)
             tags["http.method"] = info["request"]["method"]
             tags["http.scheme"] = info["request"]["scheme"]
         elif info.get("requests"):
             # requests call
             tags["http.path"] = info["requests"]["path"]
-            tags["http.query"] = info["requests"]["query"]
+            tags["http.query"] = utils.redact(info["requests"]["query"], 4096)
             tags["http.method"] = info["requests"]["method"]
             tags["http.scheme"] = info["requests"]["scheme"]
             tags["http.hostname"] = info["requests"]["hostname"]
@@ -503,10 +441,9 @@ class OTLP(base.Driver):
             if "kwargs" in info["function"]:
                 tags["kwargs"] = utils.redact(info["function"]["kwargs"], 4096)
             tags["name"] = info["function"]["name"]
-        else:
-            # pf9 start: generic passthrough for any other namespace so
-            # future instrumentation needs no further driver edits
-            tags.update(_flatten_namespace_tags(info, skip=("host",)))
-            # pf9 end
+        # pf9 start: every other namespace (rbac, rpc, ...) as <ns>.<key>
+        tags.update(_flatten_namespace_tags(info, skip=(
+            "host", "db", "request", "requests", "function")))
+        # pf9 end
 
         return tags

@@ -12,12 +12,11 @@
 #    License for the specific language governing permissions and limitations
 #    under the License.
 
-import logging
-import os
+from http import server
 import socket
+import threading
 from unittest import mock
 
-from opentelemetry.sdk import trace
 from oslo_config import cfg
 
 from osprofiler.drivers import otlp
@@ -31,6 +30,10 @@ class OTLPTestCase(test.TestCase):
         super().setUp()
 
         opts.set_defaults(cfg.CONF)
+        # no exporter thread and no network in these tests
+        patch = mock.patch("opentelemetry.sdk.trace.export.BatchSpanProcessor")
+        patch.start()
+        self.addCleanup(patch.stop)
 
         self.payload_start = {
             "name": "api-start",
@@ -61,6 +64,11 @@ class OTLPTestCase(test.TestCase):
             "otlp://127.0.0.1:6831",
             project="nova", service="api",
             conf=cfg.CONF)
+
+    @staticmethod
+    def _provider(**kwargs):
+        return otlp.OTLP("otlp://127.0.0.1:6831", project="nova",
+                         conf=cfg.CONF, **kwargs)._make_provider()
 
     def test_notify_start(self):
         self.driver.notify(self.payload_start)
@@ -118,40 +126,9 @@ class OTLPTestCase(test.TestCase):
         self.assertEqual("deny", tags["rbac.decision"])
         self.assertEqual(3, tags["rbac.count"])
         self.assertNotIn("host", tags)
-        # a nested dict is flattened one level further rather than JSON
-        # dumped, which is what e013127 shipped and the DU pods emit today
+        # a nested dict is flattened one level further, not JSON dumped
         self.assertEqual("p1", tags["rbac.context.project_id"])
         self.assertNotIn("rbac.context", tags)
-
-    def test_create_span_tags_rbac_format_matches_shipped(self):
-        """Regression lock on the rbac.* attribute format.
-
-        This is e013127's expectation verbatim. The rbac-specific
-        _flatten_rbac it shipped was replaced by the generic
-        _flatten_namespace_tags, so this asserts the generic one produces
-        byte-identical output: lists comma joined, None dropped entirely,
-        nested dicts flattened with dots. If this fails, every rbac.* value
-        already in OpenObserve changes shape.
-        """
-        payload = {
-            "info": {
-                "rbac": {
-                    "decision": "allow",
-                    "count": 1,
-                    "shadow": False,
-                    "roles": ["admin", "member"],
-                    "scope": {"project_id": "p1", "domain_id": None},
-                    "skip_me": None,
-                }
-            }
-        }
-        self.assertEqual({
-            "rbac.decision": "allow",
-            "rbac.count": 1,
-            "rbac.shadow": False,
-            "rbac.roles": "admin,member",
-            "rbac.scope.project_id": "p1",
-        }, self.driver.create_span_tags(payload))
 
     def test_create_span_tags_redacts_secrets(self):
         # the nova create-server kwargs that reached OpenObserve in the demo
@@ -205,8 +182,7 @@ class OTLPTestCase(test.TestCase):
         self.assertEqual("deny", span.attributes["rbac.decision"])
 
     @mock.patch("osprofiler.drivers.otlp.socket.gethostname")
-    @mock.patch("opentelemetry.trace.set_tracer_provider")
-    def test_host_name_falls_back_to_hostname(self, set_tp, gethostname):
+    def test_host_name_falls_back_to_hostname(self, gethostname):
         """Identity belongs in host.name, not in service.name.
 
         nova-compute and cinder-volume pass a real host id and neutron passes
@@ -215,46 +191,39 @@ class OTLPTestCase(test.TestCase):
         """
         gethostname.return_value = "nova-api-osapi-7f8755db8-4zvsj"
         for passed in (None, "", "0.0.0.0", "::", "localhost"):
-            otlp.OTLP("otlp://127.0.0.1:6831", project="nova",
-                      service="osapi_compute", host=passed, conf=cfg.CONF)
-            attrs = set_tp.call_args[0][0].resource.attributes
+            attrs = self._provider(
+                service="osapi_compute", host=passed).resource.attributes
             self.assertEqual("nova-api-osapi-7f8755db8-4zvsj",
                              attrs["host.name"], "host=%r" % (passed,))
             # service.name must stay stable, identity does not belong in it
             self.assertEqual("nova-osapi_compute", attrs["service.name"])
 
-    @mock.patch("opentelemetry.trace.set_tracer_provider")
-    def test_host_name_keeps_a_real_host(self, set_tp):
-        otlp.OTLP("otlp://127.0.0.1:6831", project="nova",
-                  service="nova-compute",
-                  host="564a27a7-4d98-45ef-8105-2b50b1715361", conf=cfg.CONF)
-        attrs = set_tp.call_args[0][0].resource.attributes
+    def test_host_name_keeps_a_real_host(self):
+        attrs = self._provider(
+            service="nova-compute",
+            host="564a27a7-4d98-45ef-8105-2b50b1715361").resource.attributes
         self.assertEqual("564a27a7-4d98-45ef-8105-2b50b1715361",
                          attrs["host.name"])
 
     @mock.patch.dict("os.environ",
                      {"OTEL_RESOURCE_ATTRIBUTES": "host.ip=10.10.8.157"})
-    @mock.patch("opentelemetry.trace.set_tracer_provider")
-    def test_resource_merges_otel_resource_attributes(self, set_tp):
-        """Resource.create merges OTEL_RESOURCE_ATTRIBUTES; Resource() does not.
+    def test_resource_merges_otel_resource_attributes(self):
+        """OTEL_RESOURCE_ATTRIBUTES is merged into the resource.
 
         This is what lets a hypervisor add host.ip from its unit file without
         another driver change, and explicit attributes must still win.
         """
-        otlp.OTLP("otlp://127.0.0.1:6831", project="nova",
-                  service="nova-compute", host="hv-uuid", conf=cfg.CONF)
-        attrs = set_tp.call_args[0][0].resource.attributes
+        attrs = self._provider(
+            service="nova-compute", host="hv-uuid").resource.attributes
         self.assertEqual("10.10.8.157", attrs["host.ip"])
         self.assertEqual("hv-uuid", attrs["host.name"])
         self.assertEqual("nova-nova-compute", attrs["service.name"])
 
     @mock.patch.dict("os.environ",
                      {"OTEL_RESOURCE_ATTRIBUTES": "host.name=spoofed"})
-    @mock.patch("opentelemetry.trace.set_tracer_provider")
-    def test_env_cannot_override_explicit_attributes(self, set_tp):
-        otlp.OTLP("otlp://127.0.0.1:6831", project="nova",
-                  service="nova-compute", host="hv-uuid", conf=cfg.CONF)
-        attrs = set_tp.call_args[0][0].resource.attributes
+    def test_env_cannot_override_explicit_attributes(self):
+        attrs = self._provider(
+            service="nova-compute", host="hv-uuid").resource.attributes
         self.assertEqual("hv-uuid", attrs["host.name"])
 
     def test_service_name_default(self):
@@ -267,145 +236,6 @@ class OTLPTestCase(test.TestCase):
         self.assertEqual("prx1-pr1-svc1", self.driver._get_service_name(
             cfg.CONF, "pr1", "svc1"))
 
-    def test_notify_stop_queues_span_instead_of_exporting(self):
-        processor = otlp._NativeExportProcessor(mock.MagicMock())
-        processor._pid = os.getpid()
-        provider = trace.TracerProvider(shutdown_on_exit=False)
-        provider.add_span_processor(processor)
-        self.driver.tracer = provider.get_tracer(__name__)
-        self.driver.notify(self.payload_start)
-        self.driver.notify(self.payload_stop)
-        self.assertEqual(1, len(processor._queue))
-        processor._make_exporter.assert_not_called()
-
-    def test_native_export_processor_drops_when_full(self):
-        processor = otlp._NativeExportProcessor(mock.MagicMock(),
-                                                max_queue=2)
-        processor._pid = os.getpid()
-        for _ in range(3):
-            processor.on_end(mock.MagicMock())
-        self.assertEqual(2, len(processor._queue))
-        self.assertEqual(1, processor.dropped)
-
-    def _exporter(self, span_bytes=10):
-        exporter = mock.MagicMock()
-        exporter._translate_data.side_effect = lambda batch: mock.Mock(
-            batch=batch,
-            ByteSize=mock.Mock(return_value=span_bytes * len(batch)))
-        return exporter
-
-    def _sent(self, exporter):
-        return [c.kwargs["request"].batch
-                for c in exporter._client.Export.call_args_list]
-
-    def test_native_export_processor_exports_from_worker(self):
-        exporter = self._exporter()
-        processor = otlp._NativeExportProcessor(lambda: exporter,
-                                                interval=0.01)
-        spans = [mock.MagicMock() for _ in range(3)]
-        for span in spans:
-            processor.on_end(span)
-        self.assertTrue(processor.force_flush(2000))
-        processor.shutdown()
-        self.assertEqual([spans], self._sent(exporter))
-        exporter.export.assert_not_called()
-        self.assertEqual(3, processor.exported)
-
-    def test_native_export_processor_caps_batch_count(self):
-        exporter = self._exporter()
-        processor = otlp._NativeExportProcessor(lambda: exporter,
-                                                batch_size=4, interval=0.01)
-        for span in range(10):
-            processor.on_end(span)
-        self.assertTrue(processor.force_flush(2000))
-        processor.shutdown()
-        sent = self._sent(exporter)
-        self.assertEqual(list(range(10)), sum(sent, []))
-        self.assertTrue(all(len(batch) <= 4 for batch in sent))
-
-    def test_native_export_processor_splits_batch_over_max_bytes(self):
-        exporter = self._exporter(span_bytes=300)
-        processor = otlp._NativeExportProcessor(mock.Mock(), max_bytes=1000)
-        processor._send(exporter, list(range(8)))
-        self.assertEqual([[0, 1], [2, 3], [4, 5], [6, 7]],
-                         self._sent(exporter))
-
-    def test_native_export_processor_single_attempt_and_rebuild(self):
-        exporters = [self._exporter(), self._exporter()]
-        for exporter in exporters:
-            exporter._client.Export.side_effect = RuntimeError("down")
-        make = mock.Mock(side_effect=exporters)
-        processor = otlp._NativeExportProcessor(
-            make, batch_size=1, interval=0.001, rebuild_after=3)
-        with mock.patch.object(otlp, "LOG") as log:
-            for _ in range(4):
-                processor.on_end(mock.MagicMock())
-            deadline = otlp._time.monotonic() + 5
-            while processor.failed < 4 and otlp._time.monotonic() < deadline:
-                otlp._time.sleep(0.01)
-            processor.shutdown()
-            log.warning.assert_not_called()
-        self.assertEqual(4, processor.failed)
-        self.assertEqual(3, exporters[0]._client.Export.call_count)
-        self.assertEqual(1, exporters[1]._client.Export.call_count)
-        self.assertEqual(2, make.call_count)
-
-    def test_native_export_processor_reports_from_on_end(self):
-        processor = otlp._NativeExportProcessor(mock.MagicMock(),
-                                                report_interval=60)
-        processor._pid = os.getpid()
-        processor._wake = mock.Mock()
-        processor.failed = 5
-        with mock.patch.object(otlp, "LOG") as log:
-            processor.on_end(mock.MagicMock())
-            processor.failed = 6
-            processor.on_end(mock.MagicMock())
-            self.assertEqual(1, log.warning.call_count)
-            processor._next_report = 0
-            processor.on_end(mock.MagicMock())
-            self.assertEqual(2, log.warning.call_count)
-            processor._next_report = 0
-            processor.on_end(mock.MagicMock())
-            self.assertEqual(2, log.warning.call_count)
-
-    def test_native_export_processor_wakes_worker_past_batch_size(self):
-        processor = otlp._NativeExportProcessor(mock.MagicMock(),
-                                                batch_size=2)
-        processor._pid = os.getpid()
-        processor._wake = otlp._threading.Event()
-        processor.on_end(mock.MagicMock())
-        self.assertFalse(processor._wake.is_set())
-        processor.on_end(mock.MagicMock())
-        self.assertTrue(processor._wake.is_set())
-
-    def test_native_export_processor_respawns_dead_worker(self):
-        processor = otlp._NativeExportProcessor(mock.MagicMock())
-        processor._pid = os.getpid()
-        processor._wake = mock.Mock()
-        processor._wake.wait.side_effect = RuntimeError("boom")
-        self.assertRaises(RuntimeError, processor._run)
-        self.assertIsNone(processor._pid)
-
-    def test_native_export_processor_restarts_after_fork(self):
-        processor = otlp._NativeExportProcessor(mock.MagicMock())
-        processor._pid = -1
-        processor._busy = processor._done = True
-        processor._queue.append(mock.MagicMock())
-        with mock.patch.object(otlp._threading, "Thread") as mock_thread:
-            processor.on_end(mock.MagicMock())
-        mock_thread.return_value.start.assert_called_once()
-        self.assertEqual(os.getpid(), processor._pid)
-        self.assertEqual(1, len(processor._queue))
-        self.assertFalse(processor._busy)
-        self.assertFalse(processor._done)
-
-    def test_driver_silences_export_thread_loggers(self):
-        for name in otlp._SILENCED_LOGGERS:
-            self.assertTrue(logging.getLogger(name).disabled, name)
-        from grpc import _observability
-        self.assertIsInstance(_observability._plugin_lock,
-                              type(otlp._threading.RLock()))
-
     def test_notify_stop_truncates_error_message(self):
         self.driver.notify(self.payload_start)
         span = mock.MagicMock()
@@ -417,11 +247,9 @@ class OTLPTestCase(test.TestCase):
         event = span.add_event.call_args[0][1]
         self.assertEqual(4096, len(event["message"]))
 
-    @mock.patch("opentelemetry.trace.set_tracer_provider")
-    def test_driver_resource_host_name_and_attribute_limit(self, set_tp):
-        otlp.OTLP("otlp://127.0.0.1:6831", project="nova",
-                  service="compute", host="hv1", conf=cfg.CONF)
-        provider = set_tp.call_args[0][0]
+    def test_driver_resource_host_name_and_attribute_limit(self):
+        provider = self._provider(
+            service="compute", host="hv1")
         self.assertEqual("hv1", provider.resource.attributes["host.name"])
         span = provider.get_tracer(__name__).start_span(
             "s", attributes={"db.statement": "x" * 10000})
@@ -432,20 +260,10 @@ class OTLPTestCase(test.TestCase):
         # with no host passed, host.name now falls back to the hostname rather
         # than being omitted, so a scheduler or conductor span still says which
         # instance emitted it
-        otlp.OTLP("otlp://127.0.0.1:6831", project="nova",
-                  service="compute", conf=cfg.CONF)
-        provider = set_tp.call_args[0][0]
+        provider = self._provider(
+            service="compute")
         self.assertEqual(socket.gethostname(),
                          provider.resource.attributes["host.name"])
-
-    @mock.patch.dict("os.environ", {"GRPC_ENABLE_FORK_SUPPORT": "true"})
-    @mock.patch("opentelemetry.trace.get_tracer_provider")
-    def test_driver_skips_export_with_grpc_fork_support(self, get_tp):
-        with mock.patch.object(otlp.LOG, "warning") as warn:
-            otlp.OTLP("otlp://127.0.0.1:6831", project="nova",
-                      service="api", conf=cfg.CONF)
-        warn.assert_called_once()
-        get_tp.return_value.add_span_processor.assert_not_called()
 
     def test_process_tags(self):
         # Need to be implemented.
@@ -470,9 +288,103 @@ class OTLPTestCase(test.TestCase):
 
     def test_notify_stop_sets_rbac_decision(self):
         self.driver.notify(self.payload_start)
-        span = self.driver.spans[0]
-        span.set_attributes = mock.MagicMock()
-        span.end = mock.MagicMock()
+        span = self.driver.spans[self.payload_start["trace_id"]]
         self.driver.notify(dict(self.payload_stop,
                                 info={"rbac": {"decision": "deny"}}))
-        span.set_attributes.assert_called_once_with({"rbac.decision": "deny"})
+        self.assertEqual("deny", span.attributes["rbac.decision"])
+
+    def test_endpoint(self):
+        for url, endpoint in (
+                ("otlp://c:4317", "http://c:4318/v1/traces"),
+                ("otlp://c", "http://c:4318/v1/traces"),
+                ("otlp://c:4318/", "http://c:4318/v1/traces"),
+                ("otlp://localhost:8158/otlp",
+                 "http://localhost:8158/otlp/v1/traces")):
+            self.assertEqual(endpoint, otlp.OTLP(
+                url, project="p", service="s", conf=cfg.CONF).endpoint)
+
+    def test_names_hold_no_ids(self):
+        vm = "0c2d2a3e-94f6-4d35-a5f2-0a2f5bd5f0f1"
+        for path, name in (
+                ("/v2.1/%s/servers/%s/action" % ("a" * 32, vm),
+                 "/v2.1/{id}/servers/{id}/action"),
+                ("/v2.1/servers", "/v2.1/servers"),
+                ("/v2/os-agents/42", "/v2/os-agents/{id}")):
+            self.assertEqual("POST " + name, self.driver._name({
+                "name": "wsgi-start",
+                "info": {"request": {"method": "POST", "path": path}}}))
+
+    def _stopped(self, info):
+        self.driver.notify(self.payload_start)
+        span = self.driver.spans[self.payload_start["trace_id"]]
+        self.driver.notify(dict(self.payload_stop, info=info))
+        return span
+
+    def test_server_error_response_fails_the_span(self):
+        for code, status in ((500, "ERROR"), (404, "OK"), (200, "OK")):
+            span = self._stopped({"http": {"status_code": code}})
+            self.assertEqual(status, span.status.status_code.name)
+            self.assertEqual(code, span.attributes["http.status_code"])
+
+    def test_error_without_a_message(self):
+        span = self._stopped({"etype": "TimeoutError", "message": ""})
+        self.assertEqual("TimeoutError", span.status.description)
+
+    def test_failed_query_has_no_result(self):
+        span = self._stopped({"etype": "E", "message": "gone", "db": {
+            "original_exception": "gone"}})
+        self.assertEqual("gone", span.status.description)
+
+    def test_secrets_in_queries_are_masked(self):
+        tags = self.driver.create_span_tags({"info": {"db": {
+            "statement": "s", "params": {"password_hash": "hunter2"}}}})
+        self.assertNotIn("hunter2", tags["db.params"])
+        for key in ("request", "requests"):
+            tags = self.driver.create_span_tags({"info": {key: {
+                "path": "/", "query": "token=hunter2&limit=1", "method": "GET",
+                "scheme": "http", "hostname": "h", "port": 1}}})
+            self.assertNotIn("hunter2", tags["http.query"])
+
+    def test_tags_are_on_every_span(self):
+        self.payload_start["tags"] = {"osprofiler.mode": "auto"}
+        self.driver.notify(self.payload_start)
+        span = self.driver.spans[self.payload_start["trace_id"]]
+        self.assertEqual("auto", span.attributes["osprofiler.mode"])
+
+    def test_failing_collector_is_reported_once_a_minute(self):
+        self.driver._export_error = "ReadTimeout"
+        with mock.patch.object(otlp.LOG, "warning") as warning:
+            for _ in range(3):
+                self.driver.notify(self.payload_start)
+                self.driver._export_error = "ReadTimeout"
+            self.assertEqual(1, warning.call_count)
+            self.driver._next_report = 0
+            self.driver.notify(self.payload_start)
+            self.assertEqual(2, warning.call_count)
+
+    def test_plain_session_posts_like_requests(self):
+        seen = []
+
+        class Handler(server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers["Content-Length"]))
+                seen.append((self.path, self.headers["X-A"], body))
+                self.send_response(503, "busy")
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        httpd = server.HTTPServer(("127.0.0.1", 0), Handler)
+        self.addCleanup(httpd.server_close)
+        thread = threading.Thread(target=httpd.handle_request)
+        thread.start()
+        session = otlp._PlainSession()
+        session.headers["X-A"] = "1"
+        response = session.post(
+            url="http://127.0.0.1:%d/v1/traces" % httpd.server_port,
+            data=b"abc", timeout=5, verify=True, cert=None)
+        thread.join()
+        self.assertEqual([("/v1/traces", "1", b"abc")], seen)
+        self.assertEqual((False, 503, "busy"), (
+            response.ok, response.status_code, response.reason))
