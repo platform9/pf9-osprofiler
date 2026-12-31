@@ -110,6 +110,47 @@ class EngineTestCase(test.TestCase):
             # asked once for the connection and never per query
             self.assertEqual(1, skip.call_count)
 
+    def _automatic(self, *statements):
+        """Run a request with always_on_sql and return its payloads."""
+        profiler.init(None)
+        self.payloads.clear()
+        profiler.start("wsgi")
+        try:
+            with mock.patch("osprofiler.web._ALWAYS_ON_SQL", True), \
+                    self.engine.connect() as conn:
+                for statement, params in statements:
+                    conn.execute(sa.text(statement), params)
+        finally:
+            profiler.stop()
+        return self.payloads
+
+    def test_automatic_request_counts_its_queries(self):
+        start, stop = self._automatic(*[("select :a", {"a": 7})] * 3)
+        self.assertEqual("wsgi-stop", stop["name"])
+        self.assertEqual(3, stop["info"]["sql"]["count"])
+        self.assertGreater(stop["info"]["sql"]["total_ms"], 0)
+
+    def test_automatic_request_shows_slow_queries_without_values(self):
+        with mock.patch("osprofiler.profiler.SLOW_QUERY", 0):
+            sent = self._automatic(*[("select :a", {"a": "secret"})] * 12)
+        spans = [p for p in sent if p["name"] == "db-start"]
+        self.assertEqual(profiler.MAX_AUTOMATIC_QUERIES, len(spans))
+        self.assertEqual({"statement": "select ?"}, spans[0]["info"]["db"])
+        self.assertGreater(spans[0]["ago"], 0)
+        self.assertEqual(sent[0]["trace_id"], spans[0]["parent_id"])
+        self.assertEqual(12, sent[-1]["info"]["sql"]["count"])
+        self.assertNotIn("secret", str(sent))
+
+    def test_automatic_request_shows_a_failed_query_without_values(self):
+        insert = ("insert into t (id) values (:a)", {"a": 987654})
+        self.assertRaises(sa.exc.IntegrityError, self._automatic,
+                          insert, insert)
+        self.assertEqual(["wsgi-start", "db-start", "db-stop", "wsgi-stop"],
+                         [p["name"] for p in self.payloads])
+        self.assertIn("IntegrityError", self.payloads[2]["info"]["etype"])
+        self.assertEqual(2, self.payloads[3]["info"]["sql"]["count"])
+        self.assertNotIn("987654", str(self.payloads))
+
     def test_a_reused_connection_does_not_keep_the_listeners(self):
         profiler.init("key")
         self._run("select 1")
@@ -159,17 +200,6 @@ class AlwaysOnSqlExclusionTestCase(test.TestCase):
     def test_always_on_trace_skips_sql(self):
         profiler.init(None, base_id="b", parent_id="p")
         self.assertTrue(sqlalchemy._skip_sql())
-
-    def test_always_on_sql_records_the_statement_without_values(self):
-        profiler.init(None, base_id="b", parent_id="p")
-        with mock.patch("osprofiler.web._ALWAYS_ON_SQL", True):
-            self.assertFalse(sqlalchemy._skip_sql())
-            with mock.patch("osprofiler.profiler.start") as start:
-                sqlalchemy._before_cursor_execute("db")(
-                    mock.MagicMock(), None, "select %s", ("secret",), None,
-                    False)
-        start.assert_called_once_with("db", info={
-            "db": {"statement": "select %s", "params": None}})
 
     def test_no_profiler_does_not_skip(self):
         # _skip_sql must be usable as a plain guard with no trace in flight

@@ -488,6 +488,10 @@ class Trace:
 # pf9: neutron checks every attribute of every row, so one list can be denied
 # hundreds of times. The first ones say why; each more costs about 0.2 ms.
 MAX_AUTOMATIC_DENIALS = 10
+# pf9: seconds from which a query in an automatic trace gets its own span, and
+# how many such spans one request can have
+SLOW_QUERY = 0.1
+MAX_AUTOMATIC_QUERIES = 10
 
 
 class _Profiler:
@@ -505,6 +509,9 @@ class _Profiler:
         # signing key.
         self.always_on = hmac_key is None
         self._denials = 0
+        # pf9: SQL of an automatic trace, see count_query()
+        self._queries = self._query_spans = 0
+        self._query_time = 0.0
         if not base_id:
             base_id = str(uuidutils.generate_uuid())
         self._trace_stack = collections.deque([base_id, parent_id or base_id])
@@ -567,14 +574,28 @@ class _Profiler:
             return
         self._start(name, info)
 
-    def _start(self, name, info):
+    def count_query(self, statement, seconds, error=None):
+        """Add one finished SQL query to the totals of an automatic trace.
+
+        A span for each query slowed neutron network lists, with 17 queries, by
+        a third under load. So only slow and failed queries get one.
+        """
+        self._queries += 1
+        self._query_time += seconds
+        if ((error or seconds >= SLOW_QUERY)
+                and self._query_spans < MAX_AUTOMATIC_QUERIES):
+            self._query_spans += 1
+            self._start("db", {"db": {"statement": statement}}, ago=seconds)
+            self.stop(error)
+
+    def _start(self, name, info, ago=None):
         info = info or {}
         info["host"] = self._host
         self._name.append(name)
         self._trace_stack.append(str(uuidutils.generate_uuid()))
         # pf9 start: undo the push when the notifier raises
         try:
-            self._notify("%s-start" % name, info)
+            self._notify("%s-start" % name, info, ago)
         except BaseException:
             self._name.pop()
             self._trace_stack.pop()
@@ -601,6 +622,11 @@ class _Profiler:
             self._denials += 1
             self._start(name, dict(info))
             self._name.pop()
+        # pf9: the outermost span of this service carries the SQL totals
+        if self._queries and not self._name:
+            info["sql"] = {"count": self._queries,
+                           "total_ms": round(self._query_time * 1000, 2)}
+            self._queries, self._query_time = 0, 0.0
         # pf9: the request ids oslo.log prints, as span attributes; db spans
         # skip it since their parent span already carries it
         if name != "db":
@@ -619,7 +645,7 @@ class _Profiler:
         finally:
             self._trace_stack.pop()
 
-    def _notify(self, name, info):
+    def _notify(self, name, info, ago=None):
         payload = {
             "name": name,
             "base_id": self.get_base_id(),
@@ -631,5 +657,8 @@ class _Profiler:
         }
         if info:
             payload["info"] = info
+        if ago:
+            # pf9: the span began this many seconds before now
+            payload["ago"] = ago
 
         notifier.notify(payload)

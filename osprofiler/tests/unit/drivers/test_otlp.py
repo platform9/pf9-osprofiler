@@ -14,6 +14,7 @@
 
 from http import server
 import socket
+import time
 import threading
 from unittest import mock
 
@@ -246,6 +247,17 @@ class OTLPTestCase(test.TestCase):
         self.assertEqual(4096, len(status.description))
         event = span.add_event.call_args[0][1]
         self.assertEqual(4096, len(event["message"]))
+
+    def test_span_reported_afterwards_gets_its_real_start(self):
+        before = time.time_ns()
+        self.payload_start["ago"] = 2.5
+        self.driver.notify(self.payload_start)
+        span = self.driver.spans[self.payload_start["trace_id"]]
+        self.assertLess(abs(before - span.start_time - 2.5e9), 1e9)
+        self.payload_stop["info"] = {"sql": {"count": 3, "total_ms": 1.5}}
+        self.driver.notify(self.payload_stop)
+        self.assertEqual(3, span.attributes["sql.count"])
+        self.assertEqual(1.5, span.attributes["sql.total_ms"])
 
     def test_driver_resource_host_name_and_attribute_limit(self):
         provider = self._provider(

@@ -123,7 +123,7 @@ def enable(hmac_keys=None, always_on=False, always_on_sql=False):
 
     :param hmac_keys: Comma-separated HMAC keys for traditional tracing.
     :param always_on: Also trace requests that carry no signed header.
-    :param always_on_sql: Record SQL queries in those traces too.
+    :param always_on_sql: Count SQL queries in those traces too.
     """
     global _ENABLED, _HMAC_KEYS, _ALWAYS_ON, _ALWAYS_ON_SQL
     _ENABLED = True

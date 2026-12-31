@@ -333,7 +333,9 @@ class OTLP(base.Driver):
                 name=self._name(payload),
                 kind=self._kind(payload['name']),
                 attributes=self.create_span_tags(payload),
-                context=ctx)
+                context=ctx,
+                start_time=(time.time_ns() - int(payload["ago"] * 1e9)
+                            if payload.get("ago") else None))
 
             span._context = self.trace_api.SpanContext(
                 trace_id=utils.uuid_to_int128(payload["base_id"]),

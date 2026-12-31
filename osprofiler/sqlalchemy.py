@@ -15,6 +15,7 @@
 
 import contextlib
 import logging as log
+import time
 
 from oslo_utils import reflection
 
@@ -44,17 +45,22 @@ def add_tracing(sqlalchemy, engine, name, hide_result=True):
 
     if _DISABLED:
         return
-    # pf9 start: listen per connection and only for a signed trace, so that
-    # untraced and automatically traced requests pay nothing per query
+    # pf9 start: listen per connection and only for a traced request, so that
+    # untraced requests pay nothing per query
     before = _before_cursor_execute(name)
     after = _after_cursor_execute(hide_result=hide_result)
 
     def on_connect(conn, *branch):
         # SQLAlchemy 1.4 also reports branches, which share conn's listeners
-        if any(branch) or profiler.get() is None or _skip_sql():
+        if any(branch) or profiler.get() is None:
             return
-        sqlalchemy.event.listen(conn, "before_cursor_execute", before)
-        sqlalchemy.event.listen(conn, "after_cursor_execute", after)
+        if not _skip_sql():
+            sqlalchemy.event.listen(conn, "before_cursor_execute", before)
+            sqlalchemy.event.listen(conn, "after_cursor_execute", after)
+        elif web._ALWAYS_ON_SQL:
+            sqlalchemy.event.listen(
+                conn, "before_cursor_execute", _start_clock)
+            sqlalchemy.event.listen(conn, "after_cursor_execute", _count)
 
     sqlalchemy.event.listen(engine, "engine_connect", on_connect)
     # SQLAlchemy 2.0 allows this one on an engine only. It runs only on errors.
@@ -74,8 +80,9 @@ def wrap_session(sqlalchemy, sess):
 def _skip_sql():
     """True when the current trace must not record SQL spans.
 
-    Always-on traces skip SQL unless [profiler] always_on_sql is set, because
-    each query adds a span inside the request. Signed traces keep it.
+    Always-on traces skip SQL because the per-query latency is not worth paying
+    on every request. With [profiler] always_on_sql they count the queries, see
+    _count(). Signed traces keep the spans.
 
     MUST gate all three listeners, never just the before-hook: there is one
     start (_before_cursor_execute) and two stops (_after_cursor_execute and
@@ -83,7 +90,23 @@ def _skip_sql():
     first query's stop pops the WSGI span and the second raises IndexError out
     of profiler.stop() into the request. See precondition 6.
     """
-    return profiler.is_always_on() and not web._ALWAYS_ON_SQL
+    return profiler.is_always_on()
+
+
+# pf9 start: automatic traces only count the queries and add up their time
+def _start_clock(conn, *args):
+    conn._osprofiler_clock = time.perf_counter()
+
+
+def _count(conn, cursor, statement, *args, error=None):
+    started = getattr(conn, "_osprofiler_clock", None)
+    if started is None:
+        return
+    conn._osprofiler_clock = None
+    p = profiler.get()
+    if p is not None and p.always_on:
+        p.count_query(statement, time.perf_counter() - started, error)
+# pf9 end
 
 
 def _before_cursor_execute(name):
@@ -94,8 +117,7 @@ def _before_cursor_execute(name):
             return
         info = {"db": {
             "statement": statement,
-            # values can be personal data, so automatic traces leave them out
-            "params": None if profiler.is_always_on() else params}
+            "params": params}
         }
         profiler.start(name, info=info)
         # pf9: the profiler whose span this query has open, see handle_error
@@ -136,6 +158,14 @@ def handle_error(exception_context):
     # bad parameter or a lost connection. Those have no span of their own, and
     # a stop would close the caller's.
     conn = exception_context.connection
+    if getattr(conn, "_osprofiler_clock", None) is not None:
+        # the message can quote values, so keep the class and MySQL's number
+        ex = exception_context.original_exception
+        number = ex.args[0] if ex.args and isinstance(ex.args[0], int) else ""
+        _count(conn, None, exception_context.statement or "", error={
+            "etype": reflection.get_class_name(ex),
+            "message": "%s %s" % (type(ex).__name__, number)})
+        return
     p = getattr(conn, "_osprofiler", None)
     if p is None or p is not profiler.get():
         return

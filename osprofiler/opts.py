@@ -108,17 +108,18 @@ Trace requests automatically, without a signed trace header.
 
 A request with a sampled W3C traceparent header joins that trace, and a
 request that changes something starts one if it has no traceparent. These
-traces never hold arguments, and SQL queries only with always_on_sql.
+traces never hold arguments or SQL values.
 """)
 
 _always_on_sql_opt = cfg.BoolOpt(
     "always_on_sql",
     default=False,
     help="""
-Also record SQL queries in the automatic traces of always_on.
+Also count SQL queries in the automatic traces of always_on.
 
-Needs trace_sqlalchemy. The statement is recorded without its parameters. Each
-query adds a span inside the request, so measure the cost before enabling it.
+Needs trace_sqlalchemy. The service's outermost span gets the number of queries
+and their total time. Only a slow or failed query gets a span of its own, with
+the statement and without its parameters.
 """)
 # pf9 end
 
