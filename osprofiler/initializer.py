@@ -20,6 +20,7 @@ import logging
 from osprofiler import _utils as utils
 from osprofiler import notifier
 from osprofiler import requests
+from osprofiler import rpc
 from osprofiler import web
 
 LOG = logging.getLogger(__name__)
@@ -28,13 +29,18 @@ LOG = logging.getLogger(__name__)
 # pf9 start: tee every payload to the DEBUG log so a policy decision known
 # only at stop time is visible without a separate trace backend
 def _log_and_notify(real_notifier, payload):
-    if LOG.isEnabledFor(logging.DEBUG):
+    if (LOG.isEnabledFor(logging.DEBUG)
+            and payload.get("tags", {}).get("osprofiler.mode") != "auto"):
         try:
             LOG.debug("osprofiler_trace %s", utils.redact(
                 json.dumps(payload, default=str)))
         except Exception:
             LOG.exception("Failed to log osprofiler payload")
-    real_notifier(payload)
+    try:
+        real_notifier(payload)
+    except Exception:
+        # a tracing fault must never fail the request being traced
+        LOG.exception("Failed to record an osprofiler span")
 # pf9 end
 
 
@@ -59,6 +65,11 @@ def init_from_conf(conf, context, project, service, host, **kwargs):
         conf=conf,
         **kwargs)
     notifier.set(functools.partial(_log_and_notify, _notifier))
-    web.enable(hmac_keys=conf.profiler.hmac_keys)
+    web.enable(hmac_keys=conf.profiler.hmac_keys,
+               always_on=conf.profiler.always_on)
+    rpc.enable()
+    # pf9: says which copy runs, because an overlay can shadow the image's own
+    LOG.info("osprofiler loaded from %s, always_on=%s", __file__,
+             conf.profiler.always_on)
     if conf.profiler.trace_requests:
         requests.enable()

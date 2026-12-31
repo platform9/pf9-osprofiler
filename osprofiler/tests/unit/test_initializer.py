@@ -22,8 +22,10 @@ class InitializerTestCase(testtools.TestCase):
     @mock.patch("osprofiler.notifier.set")
     @mock.patch("osprofiler.notifier.create")
     @mock.patch("osprofiler.web.enable")
-    def test_initializer(self, web_enable_mock, notifier_create_mock,
-                         notifier_set_mock):
+    @mock.patch("osprofiler.rpc.enable")
+    @mock.patch("osprofiler.requests.enable", mock.Mock())
+    def test_initializer(self, rpc_enable_mock, web_enable_mock,
+                         notifier_create_mock, notifier_set_mock):
         conf = mock.Mock()
         conf.profiler.connection_string = "driver://"
         conf.profiler.hmac_keys = "hmac_keys"
@@ -41,7 +43,9 @@ class InitializerTestCase(testtools.TestCase):
             "driver://", context=context, project=project, service=service,
             host=host, conf=conf)
         notifier_set_mock.assert_called_once_with(mock.ANY)
-        web_enable_mock.assert_called_once_with(hmac_keys="hmac_keys")
+        web_enable_mock.assert_called_once_with(
+            hmac_keys="hmac_keys", always_on=conf.profiler.always_on)
+        rpc_enable_mock.assert_called_once_with()
 
         # the wrapper passed to notifier.set() must tee to the log and
         # still call the real notifier
@@ -71,6 +75,8 @@ class InitializerTestCase(testtools.TestCase):
     @mock.patch("osprofiler.notifier.set")
     @mock.patch("osprofiler.notifier.create")
     @mock.patch("osprofiler.web.enable")
+    @mock.patch("osprofiler.rpc.enable", mock.Mock())
+    @mock.patch("osprofiler.requests.enable", mock.Mock())
     def test_initializer_tee_calls_notifier_even_if_log_serialization_fails(
             self, web_enable_mock, notifier_create_mock, notifier_set_mock):
         conf = mock.Mock()
@@ -96,3 +102,7 @@ class InitializerTestCase(testtools.TestCase):
             wrapper(payload)
 
         notifier_mock.assert_called_once_with(payload)
+
+        # and a notifier that fails must not fail the traced request
+        notifier_mock.side_effect = RuntimeError("down")
+        wrapper(payload)
