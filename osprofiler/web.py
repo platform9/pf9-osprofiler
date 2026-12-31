@@ -107,6 +107,8 @@ def get_trace_id_headers():
 
 _ENABLED = None
 _HMAC_KEYS = None
+# pf9: [profiler] always_on
+_ALWAYS_ON = False
 
 
 def disable():
@@ -115,13 +117,15 @@ def disable():
     _ENABLED = False
 
 
-def enable(hmac_keys=None):
+def enable(hmac_keys=None, always_on=False):
     """Enable middleware.
 
     :param hmac_keys: Comma-separated HMAC keys for traditional tracing.
+    :param always_on: Also trace requests that carry no signed header.
     """
-    global _ENABLED, _HMAC_KEYS
+    global _ENABLED, _HMAC_KEYS, _ALWAYS_ON
     _ENABLED = True
+    _ALWAYS_ON = always_on
     _HMAC_KEYS = utils.split(hmac_keys or "")
 
 
@@ -137,9 +141,7 @@ class WsgiMiddleware:
         :param hmac_keys: Only trace header signed with these keys will be
                           processed.
         :param enabled: Enable/disable middleware.
-        :param always_on: Additionally start a trace from an inbound
-                          edge-minted W3C traceparent, with no key required.
-                          Default off, so an upgrade changes nothing.
+        :param always_on: Same as [profiler] always_on, for one paste filter.
         :param kwargs: Other keyword arguments (ignored).
         """
         self.application = application
@@ -173,8 +175,37 @@ class WsgiMiddleware:
             return False
         return True
 
+    def _automatic_trace(self, environ):
+        """Ids of the automatic trace this request belongs to, or None."""
+        if not (self.always_on or _ALWAYS_ON):
+            return None
+        traceparent = environ.get("HTTP_TRACEPARENT")
+        if traceparent:
+            # malformed or not sampled: the edge decided, do not start our own
+            base_id, parent_id, sampled = extract_w3c_context(
+                {W3C_TRACEPARENT: traceparent})
+            if not sampled:
+                return None
+            return {"hmac_key": None, "base_id": str(uuid.UUID(base_id)),
+                    "parent_id": parent_id}
+        # Changes made inside the DU, such as a VM HA evacuation, never pass
+        # the edge. Reads are left out, because they are mostly polling, and
+        # so are logins, which are the most frequent POST of all.
+        if (environ["REQUEST_METHOD"] in ("GET", "HEAD", "OPTIONS")
+                or environ.get("PATH_INFO", "").endswith("/auth/tokens")):
+            return None
+        return {"hmac_key": None}
+
+    def __call__(self, environ, start_response):
+        # An untraced request, which is nearly all of them, pays for these
+        # lookups only and not for a webob request and response.
+        if ("HTTP_X_TRACE_INFO" not in environ
+                and self._automatic_trace(environ) is None):
+            return self.application(environ, start_response)
+        return self._traced(environ, start_response)
+
     @webob.dec.wsgify
-    def __call__(self, request):
+    def _traced(self, request):
         if (_ENABLED is not None and not _ENABLED
                 or _ENABLED is None and not self.enabled):
             return request.get_response(self.application)
@@ -184,15 +215,11 @@ class WsgiMiddleware:
                                          _HMAC_KEYS or self.hmac_keys)
 
         if not self._trace_is_valid(trace_info):
-            # No valid signature. Always-on mode: join an edge-minted
-            # traceparent instead, with no key. hmac_key None is the marker,
-            # see _Profiler.__init__.
-            w3c_tid, w3c_pid, sampled = extract_w3c_context(request.headers)
-            if not (self.always_on and w3c_tid and sampled):
+            # No valid signature. hmac_key None marks an automatic trace, see
+            # _Profiler.__init__.
+            trace_info = self._automatic_trace(request.environ)
+            if trace_info is None:
                 return request.get_response(self.application)
-            trace_info = {"hmac_key": None,
-                          "base_id": str(uuid.UUID(w3c_tid)),
-                          "parent_id": w3c_pid}
 
         # NOTE(pf9): the inbound traceparent deliberately does NOT override the
         # base_id of a signed trace. It used to, unconditionally, which meant
@@ -220,6 +247,7 @@ class WsgiMiddleware:
         if p is not None:
             p.inbound_request_id = request.headers.get(
                 "X-Openstack-Request-Id")
+            p.tags["entry.method"] = request.method
             p._ctx0 = (profiler._oslo_ctx.get_current()
                        if profiler._oslo_ctx else None)
         profiler.start(self.name, info=info)

@@ -99,6 +99,19 @@ ensures it can be used from client side to generate the trace, containing
 information from all possible resources.
 """)
 
+# pf9 start
+_always_on_opt = cfg.BoolOpt(
+    "always_on",
+    default=False,
+    help="""
+Trace requests automatically, without a signed trace header.
+
+A request with a sampled W3C traceparent header joins that trace, and a
+request that changes something starts one if it has no traceparent. These
+traces hold HTTP, RPC and policy spans only, never SQL queries or arguments.
+""")
+# pf9 end
+
 _connection_string_opt = cfg.StrOpt(
     "connection_string",
     default="messaging://",
@@ -178,6 +191,7 @@ _PROFILER_OPTS = [
     _trace_sqlalchemy_opt,
     _trace_requests_opt,
     _hmac_keys_opt,
+    _always_on_opt,
     _connection_string_opt,
     _es_doc_type_opt,
     _es_scroll_time_opt,

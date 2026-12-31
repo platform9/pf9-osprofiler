@@ -14,7 +14,9 @@
 #    under the License.
 
 from unittest import mock
+import uuid
 
+import webob
 from webob import response as webob_response
 
 from osprofiler import _utils as utils
@@ -54,7 +56,8 @@ class WebTestCase(test.TestCase):
         profiler.init("key", base_id="y", parent_id="z")
         headers = web.get_trace_id_headers()
         self.assertEqual(sorted(headers.keys()),
-                         sorted(["X-Trace-Info", "X-Trace-HMAC", "traceparent"]))
+                         sorted(["X-Trace-Info", "X-Trace-HMAC",
+                                 "traceparent"]))
 
         trace_info = utils.signed_unpack(headers["X-Trace-Info"],
                                          headers["X-Trace-HMAC"], ["key"])
@@ -103,7 +106,7 @@ class WebMiddlewareTestCase(test.TestCase):
         request.headers = headers
 
         middleware = web.WsgiMiddleware("app", hmac_key, enabled=enabled)
-        self.assertEqual("yeah!", middleware(request))
+        self.assertEqual("yeah!", middleware._traced(request))
         request.get_response.assert_called_once_with("app")
         self.assertEqual(0, mock_profiler_init.call_count)
 
@@ -204,7 +207,7 @@ class WebMiddlewareTestCase(test.TestCase):
 
         middleware = web.WsgiMiddleware("app", "secret1,%s" % hmac_key,
                                         enabled=True)
-        self.assertEqual(resp, middleware(request))
+        self.assertEqual(resp, middleware._traced(request))
         mock_profiler_init.assert_called_once_with(hmac_key=hmac_key,
                                                    base_id="1",
                                                    parent_id="2")
@@ -232,7 +235,7 @@ class WebMiddlewareTestCase(test.TestCase):
 
         middleware = web.WsgiMiddleware("app", "%s,secret2" % hmac_key,
                                         enabled=True)
-        self.assertEqual(resp, middleware(request))
+        self.assertEqual(resp, middleware._traced(request))
         mock_profiler_init.assert_called_once_with(hmac_key=hmac_key,
                                                    base_id="1",
                                                    parent_id="2")
@@ -262,7 +265,7 @@ class WebMiddlewareTestCase(test.TestCase):
 
         request.environ = {"openstack.request_id": "req-1"}
         middleware = web.WsgiMiddleware("app", hmac_key, enabled=True)
-        self.assertEqual(resp, middleware(request))
+        self.assertEqual(resp, middleware._traced(request))
         mock_profiler_init.assert_called_once_with(hmac_key=hmac_key,
                                                    base_id="1",
                                                    parent_id="2")
@@ -285,7 +288,7 @@ class WebMiddlewareTestCase(test.TestCase):
         request.get_response.return_value = resp = webob_response.Response()
         web.disable()
         middleware = web.WsgiMiddleware("app", "hmac_key", enabled=True)
-        self.assertEqual(resp, middleware(request))
+        self.assertEqual(resp, middleware._traced(request))
         self.assertEqual(mock_profiler_init.call_count, 0)
 
     @mock.patch("osprofiler.web.profiler.init")
@@ -310,10 +313,11 @@ class WebMiddlewareTestCase(test.TestCase):
 
         web.enable("super_secret_key1,super_secret_key2")
         middleware = web.WsgiMiddleware("app", enabled=True)
-        self.assertEqual(resp, middleware(request))
+        self.assertEqual(resp, middleware._traced(request))
         mock_profiler_init.assert_called_once_with(hmac_key=hmac_key,
                                                    base_id="1",
                                                    parent_id="2")
+
 
 class WebAlwaysOnTestCase(test.TestCase):
     """Edge-minted W3C traceparent, the always-on mode."""
@@ -337,7 +341,9 @@ class WebAlwaysOnTestCase(test.TestCase):
         self.resp = webob_response.Response()
         request.get_response.return_value = self.resp
         request.headers = headers
-        request.environ = {}
+        request.environ = {"REQUEST_METHOD": "GET"}
+        if "traceparent" in headers:
+            request.environ["HTTP_TRACEPARENT"] = headers["traceparent"]
         request.path = "path"
         request.query_string = "query"
         request.method = "method"
@@ -364,7 +370,7 @@ class WebAlwaysOnTestCase(test.TestCase):
         })
         middleware = web.WsgiMiddleware("app", hmac_key, enabled=True,
                                         always_on=True)
-        self.assertEqual(self.resp, middleware(request))
+        self.assertEqual(self.resp, middleware._traced(request))
         mock_init.assert_called_once_with(hmac_key=hmac_key,
                                           base_id="signed-base",
                                           parent_id="signed-parent")
@@ -382,7 +388,7 @@ class WebAlwaysOnTestCase(test.TestCase):
         })
         middleware = web.WsgiMiddleware("app", hmac_key, enabled=True,
                                         always_on=True)
-        self.assertEqual(self.resp, middleware(request))
+        self.assertEqual(self.resp, middleware._traced(request))
         mock_init.assert_called_once_with(hmac_key=hmac_key, base_id="b",
                                           parent_id="p")
 
@@ -391,7 +397,7 @@ class WebAlwaysOnTestCase(test.TestCase):
         request = self._request({"traceparent": self._traceparent()})
         middleware = web.WsgiMiddleware("app", None, enabled=True,
                                         always_on=True)
-        self.assertEqual(self.resp, middleware(request))
+        self.assertEqual(self.resp, middleware._traced(request))
         mock_init.assert_called_once_with(hmac_key=None,
                                           base_id=self.BASE_ID,
                                           parent_id=self.SPAN_ID)
@@ -403,14 +409,14 @@ class WebAlwaysOnTestCase(test.TestCase):
         request = self._request({"traceparent": self._traceparent(False)})
         middleware = web.WsgiMiddleware("app", None, enabled=True,
                                         always_on=True)
-        self.assertEqual(self.resp, middleware(request))
+        self.assertEqual(self.resp, middleware._traced(request))
         self.assertEqual(0, mock_init.call_count)
 
     @mock.patch("osprofiler.web.profiler.init")
     def test_traceparent_ignored_when_always_on_is_off(self, mock_init):
         request = self._request({"traceparent": self._traceparent()})
         middleware = web.WsgiMiddleware("app", None, enabled=True)
-        self.assertEqual(self.resp, middleware(request))
+        self.assertEqual(self.resp, middleware._traced(request))
         self.assertEqual(0, mock_init.call_count)
 
     @mock.patch("osprofiler.web.profiler.init")
@@ -421,9 +427,8 @@ class WebAlwaysOnTestCase(test.TestCase):
             request = self._request({"traceparent": bad})
             middleware = web.WsgiMiddleware("app", None, enabled=True,
                                             always_on=True)
-            self.assertEqual(self.resp, middleware(request))
+            self.assertEqual(self.resp, middleware._traced(request))
             self.assertEqual(0, mock_init.call_count, bad)
-
 
     def test_middleware_decision_wins_over_a_leaked_profiler(self):
         # precondition 7: profiler.init() is a no-op when the thread already
@@ -442,8 +447,63 @@ class WebAlwaysOnTestCase(test.TestCase):
                 mock.patch("osprofiler.web.profiler.stop"):
             middleware = web.WsgiMiddleware("app", None, enabled=True,
                                             always_on=True)
-            middleware(request)
+            middleware._traced(request)
         self.assertEqual(self.BASE_ID, seen["base_id"])
+
+
+class WebPassThroughTestCase(test.TestCase):
+    """What the middleware does before it builds a webob request."""
+
+    def setUp(self):
+        super().setUp()
+        profiler.clean()
+        web.enable("key", always_on=True)
+        self.addCleanup(web.enable)
+        self.addCleanup(profiler.clean)
+
+    def _mode(self, method="GET", path="/servers", **environ):
+        seen = []
+
+        def app(environ, start_response):
+            p = profiler.get()
+            seen.append(p and (p.tags["osprofiler.mode"],
+                               p.tags["entry.method"], p.get_base_id()))
+            start_response("200 OK", [])
+            return [b""]
+
+        request = webob.Request.blank(path, method=method)
+        request.environ.update(environ)
+        request.get_response(web.WsgiMiddleware(app))
+        self.assertIsNone(profiler.get())
+        return seen[0]
+
+    def test_read_without_a_trace_header_is_not_traced(self):
+        with mock.patch.object(web.WsgiMiddleware, "_traced") as traced:
+            self.assertIsNone(self._mode())
+        traced.assert_not_called()
+
+    def test_change_without_a_trace_header_starts_a_trace(self):
+        for method in ("POST", "PUT", "PATCH", "DELETE"):
+            self.assertEqual(("auto", method), self._mode(method)[:2])
+
+    def test_login_never_starts_a_trace(self):
+        self.assertIsNone(self._mode("POST", "/v3/auth/tokens"))
+
+    def test_edge_decides_when_it_sent_a_traceparent(self):
+        ids = "00-{}-{}-".format("a" * 32, "b" * 16)
+        self.assertEqual(str(uuid.UUID("a" * 32)),
+                         self._mode(HTTP_TRACEPARENT=ids + "01")[2])
+        for refused in (ids + "00", "garbage"):
+            self.assertIsNone(self._mode("POST", HTTP_TRACEPARENT=refused))
+
+    def test_nothing_automatic_when_always_on_is_off(self):
+        web.enable("key")
+        self.assertIsNone(self._mode("POST"))
+
+    def test_signed_trace_wins(self):
+        info, signature = utils.signed_pack({"base_id": "b"}, "key")
+        self.assertEqual(("signed", "GET", "b"), self._mode(
+            HTTP_X_TRACE_INFO=info.decode(), HTTP_X_TRACE_HMAC=signature))
 
 
 class WebDisableTestCase(test.TestCase):
