@@ -60,6 +60,15 @@ class UtilsTestCase(test.TestCase):
 
         self.assertEqual(h.hexdigest(), utils.generate_hmac(data, hmac_key))
 
+    def test_signed_unpack_accepts_sha256(self):
+        data, sha1 = utils.signed_pack({"base_id": "b"}, "key")
+        self.assertEqual(40, len(sha1))
+        sha256 = utils.generate_hmac(data, "key", hashlib.sha256)
+        for signature in (sha1, sha256):
+            self.assertEqual({"base_id": "b", "hmac_key": "key"},
+                             utils.signed_unpack(data, signature, ["key"]))
+        self.assertIsNone(utils.signed_unpack(data, sha256, ["other"]))
+
     def test_signed_pack_unpack(self):
         hmac = "secret"
         data = {"some": "data"}

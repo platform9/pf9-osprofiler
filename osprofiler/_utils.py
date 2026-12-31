@@ -67,9 +67,9 @@ def binary_decode(data, encoding="utf-8"):
         raise TypeError("Expected binary or string type")
 
 
-def generate_hmac(data, hmac_key):
+def generate_hmac(data, hmac_key, digestmod=hashlib.sha1):
     """Generate a hmac using a known key given the provided content."""
-    h = hmac.new(binary_encode(hmac_key), digestmod=hashlib.sha1)
+    h = hmac.new(binary_encode(hmac_key), digestmod=digestmod)
     h.update(binary_encode(data))
     return h.hexdigest()
 
@@ -103,9 +103,12 @@ def signed_unpack(data, hmac_data, hmac_keys):
     hmac_data = hmac_data.strip()
     if not hmac_data:
         return None
+    # pf9: osprofiler 4.5 and later sign with SHA256. Accept both, and keep
+    # signing with SHA1 until every service and host accepts SHA256.
+    digestmod = hashlib.sha256 if len(hmac_data) == 64 else hashlib.sha1
     for hmac_key in hmac_keys:
         try:
-            user_hmac_data = generate_hmac(data, hmac_key)
+            user_hmac_data = generate_hmac(data, hmac_key, digestmod)
         except Exception:  # nosec
             pass
         else:
@@ -195,8 +198,10 @@ def uuid_to_int128(span_uuid):
 # on an ASCII-lowered copy (same offsets): re's (?i) is ~20x slower
 _SECRET_RE = re.compile(
     r"""((?:password|passwd|adminpass|admin_pass|new_pass|passphrase|token"""
-    r"""|secret|private_key|credential|auth_key)[\w-]{0,40}\\?['"]?\s*[:=]\s*)"""
-    r"""(\\"(?:[^"\\]|\\[^"])*\\"|'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|[^\s,)}\]{[(]+)""")
+    r"""|secret|private_key|credential|auth_key)"""
+    r"""[\w-]{0,40}\\?['"]?\s*[:=]\s*)"""
+    r"""(\\"(?:[^"\\]|\\[^"])*\\"|"""
+    r"""'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|[^\s,)}\]{[(]+)""")
 _URL_CRED_RE = re.compile(r"""(://[^:/@\s'"]+:)[^@\s'"]+@""")
 _ASCII_LOWER = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)
 

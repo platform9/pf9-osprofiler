@@ -118,6 +118,7 @@ class ProfilerTestCase(test.TestCase):
             "trace_id": "44",
             "info": info,
             "timestamp": now.strftime("%Y-%m-%dT%H:%M:%S.%f"),
+            "tags": {"osprofiler.mode": "signed"},
         }
 
         prof = profiler._Profiler("secret", base_id="1", parent_id="2")
@@ -144,6 +145,7 @@ class ProfilerTestCase(test.TestCase):
             "trace_id": "44",
             "info": info,
             "timestamp": now.strftime("%Y-%m-%dT%H:%M:%S.%f"),
+            "tags": {"osprofiler.mode": "signed"},
         }
 
         mock_notify.assert_called_once_with(payload)
@@ -217,6 +219,12 @@ def trace_with_result_func(a, i=10):
 
 class TraceDecoratorTestCase(test.TestCase):
 
+    def setUp(self):
+        super().setUp()
+        # only a signed trace records function calls
+        profiler.init("secret", base_id="1", parent_id="2")
+        self.addCleanup(profiler.clean)
+
     @mock.patch("osprofiler.profiler.notifier.notify")
     def test_start_notify_fails(self, mock_notify):
 
@@ -224,8 +232,6 @@ class TraceDecoratorTestCase(test.TestCase):
         def fn():
             pass
 
-        profiler.init("secret", base_id="1", parent_id="2")
-        self.addCleanup(profiler.clean)
         mock_notify.side_effect = RuntimeError("notifier down")
         self.assertRaises(RuntimeError, fn)
         mock_notify.assert_called_once()
@@ -381,6 +387,12 @@ def possible_mock_calls(name, info):
 
 
 class TraceClsDecoratorTestCase(test.TestCase):
+
+    def setUp(self):
+        super().setUp()
+        # only a signed trace records function calls
+        profiler.init("secret", base_id="1", parent_id="2")
+        self.addCleanup(profiler.clean)
 
     @mock.patch("osprofiler.profiler.stop")
     @mock.patch("osprofiler.profiler.start")
@@ -553,6 +565,12 @@ class FakeTraceWithMetaclassPrivate(FakeTraceWithMetaclassBase):
 
 class TraceWithMetaclassTestCase(test.TestCase):
 
+    def setUp(self):
+        super().setUp()
+        # only a signed trace records function calls
+        profiler.init("secret", base_id="1", parent_id="2")
+        self.addCleanup(profiler.clean)
+
     def test_no_name_exception(self):
         def define_class_with_no_name():
             class FakeTraceWithMetaclassNoName(FakeTracedCls,
@@ -686,7 +704,8 @@ class LogIdsTestCase(test.TestCase):
         """The nova-compute regression guard. Do not relax this."""
         import msgpack
         for setup in (lambda: None,
-                      lambda: profiler.init("key", base_id="b", parent_id="p")):
+                      lambda: profiler.init("key", base_id="b",
+                                            parent_id="p")):
             profiler.clean()
             setup()
             r = self._record()
@@ -703,3 +722,86 @@ class LogIdsTestCase(test.TestCase):
         f = logging.getLogRecordFactory()
         profiler._install_log_ids()
         self.assertIs(f, logging.getLogRecordFactory())
+
+    def test_caller_may_pass_its_own_extra_key(self):
+        """Logger.makeRecord refuses a key the record already holds."""
+        log = logging.getLogger("caller")
+        with self.assertLogs(log) as logs:
+            log.warning("m", extra={"extra": {"mine": 1}})
+        self.assertEqual({"mine": 1}, logs.records[0].extra)
+        self.assertNotIn("extra", self._record().__dict__)
+
+
+class UntracedCallTestCase(test.TestCase):
+    """Function calls outside a signed trace must cost next to nothing."""
+
+    def setUp(self):
+        super().setUp()
+        profiler.clean()
+        self.addCleanup(profiler.clean)
+
+    def test_arguments_are_not_formatted(self):
+        class Costly:
+            def __repr__(self):
+                raise AssertionError("formatted")
+
+        @profiler.trace("fn")
+        def fn(arg):
+            return 7
+
+        with mock.patch("osprofiler.profiler.notifier.notify") as notify:
+            self.assertEqual(7, fn(Costly()))
+            profiler.init(None)
+            self.assertEqual(7, fn(Costly()))
+        notify.assert_not_called()
+
+    def test_stop_without_start_does_not_raise(self):
+        profiler.init("key")
+        profiler.stop()
+
+
+class ErrorSpanTestCase(test.TestCase):
+    """An ERROR log line inside a trace becomes a failed span."""
+
+    def setUp(self):
+        super().setUp()
+        profiler.clean()
+        self.addCleanup(profiler.clean)
+        patch = mock.patch("osprofiler.profiler.notifier.notify")
+        self.notify = patch.start()
+        self.addCleanup(patch.stop)
+
+    def _log(self, name="nova.compute.manager", level=logging.ERROR):
+        log = logging.getLogger(name)
+        with self.assertLogs(log, logging.DEBUG):
+            try:
+                raise ValueError("no space")
+            except ValueError:
+                log.log(level, "Instance %s failed", "vm1", exc_info=True)
+
+    def test_error_line(self):
+        profiler.init(None, base_id="b", parent_id="p")
+        self._log()
+        start, stop = [c.args[0] for c in self.notify.call_args_list]
+        self.assertEqual(("log.error-start", "b", "p"),
+                         (start["name"], start["base_id"], start["parent_id"]))
+        self.assertEqual("ValueError", stop["info"]["etype"])
+        self.assertEqual("Instance vm1 failed", stop["info"]["message"])
+        self.assertEqual("p", profiler.get().get_id())
+
+    def test_not_for_other_lines(self):
+        self._log()     # no trace
+        profiler.init(None)
+        self._log(level=logging.WARNING)
+        self._log("keystone.server.flask.application")
+        self._log("osprofiler.initializer")
+        logging.makeLogRecord({"levelno": logging.ERROR})
+        self.notify.assert_not_called()
+
+    def test_broken_tracing_does_not_break_the_log_call(self):
+        profiler.init(None)
+        self.notify.side_effect = RuntimeError("down")
+        self._log()
+        self.notify.side_effect = None
+        self._log()
+        self.assertEqual(3, self.notify.call_count)

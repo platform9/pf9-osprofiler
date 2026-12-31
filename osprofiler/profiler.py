@@ -43,22 +43,65 @@ __local_ctx = threading.local()
 # ContextFormatter defaults to "" when absent, so a format using it stays
 # safe on images without this fork (ColorHandler, unused in the charts,
 # would overwrite it)
+class _LogExtra(object):
+    """The ids as record.extra, all that oslo.log's JSONFormatter prints.
+
+    A class attribute and not an instance one, because Logger.makeRecord
+    raises KeyError when a caller passes an "extra" key that is already in the
+    record's __dict__, and because oslo.privsep serializes that __dict__.
+    """
+
+    def __get__(self, record, owner=None):
+        if record is None:
+            return self
+        return {"otelTraceID": record.otelTraceID,
+                "otelSpanID": record.otelSpanID}
+
+
+class _LogRecord(logging.LogRecord):
+    extra = _LogExtra()
+
+
+# Loggers that write ERROR for ordinary client mistakes, such as a 404
+_EXPECTED_ERROR_LOGGERS = ("keystone.server.flask.application",)
+
+
+def _error_span(p, record):
+    """Record an ERROR log line as a short failed span of the active trace.
+
+    Work can fail long after the request that asked for it was answered, for
+    example a VM build. The service then catches the error and only logs it, so
+    no open span is left to mark as failed.
+    """
+    if (getattr(__local_ctx, "in_error_span", False)
+            or record.name.startswith("osprofiler")
+            or record.name in _EXPECTED_ERROR_LOGGERS):
+        return
+    __local_ctx.in_error_span = True
+    try:
+        exc_type = record.exc_info[0] if record.exc_info else None
+        p.start("log.error", info={"log": {"logger": record.name}})
+        p.stop(info={"etype": exc_type.__name__ if exc_type else "log",
+                     "message": record.getMessage()})
+    except Exception:  # nosec: tracing must never break a log call
+        pass
+    finally:
+        __local_ctx.in_error_span = False
+
+
 def _install_log_ids():
     base = logging.getLogRecordFactory()
     if getattr(base, "_osprofiler", False):
         return
-    # oslo.log JSONFormatter (the charts' otel_enabled mode) emits only
-    # record.extra, since the oslo.log adapter overwrites extra_keys.
-    # A plain dict, copied per record: oslo.privsep msgpack-serializes log
-    # records to its parent and cannot serialize a mappingproxy
     untraced = {"otelTraceID": "0", "otelSpanID": "0"}
 
     def factory(*args, **kwargs):
         record = base(*args, **kwargs)
+        if type(record) is logging.LogRecord:
+            record.__class__ = _LogRecord
         p = getattr(__local_ctx, "profiler", None)
         if p is None:
             record.__dict__.update(untraced)
-            record.extra = dict(untraced)
             return record
         # one uuid parse per span, not per record
         sid = p.get_id()
@@ -70,8 +113,9 @@ def _install_log_ids():
             ids["color"] = "[trace=%s span=%s] " % (tid, spid)
             cached = p._log_ids = (sid, ids)
         record.__dict__.update(cached[1])
-        record.extra = {"otelTraceID": cached[1]["otelTraceID"],
-                        "otelSpanID": cached[1]["otelSpanID"]}
+        # makeLogRecord() builds a blank record, with no level, to fill in
+        if (record.levelno or 0) >= logging.ERROR:
+            _error_span(p, record)
         return record
     factory._osprofiler = True
     logging.setLogRecordFactory(factory)
@@ -220,7 +264,13 @@ def trace(name, info=None, hide_args=False, hide_result=True,
             # F823 local variable 'info'
             # (defined in enclosing scope on line xxx)
             # referenced before assignment
-            info_ = info
+            # pf9: return before str(args), which costs about 150 us for a nova
+            # Instance, on every call that no signed trace is watching
+            p = get()
+            if p is None or p.always_on:
+                return f(*args, **kwargs)
+            # copied, because concurrent calls must not share the arguments
+            info_ = dict(info, function=dict(info["function"]))
             if "name" not in info_["function"]:
                 # Get this once (as it should **not** be changing in
                 # subsequent calls).
@@ -237,6 +287,11 @@ def trace(name, info=None, hide_args=False, hide_result=True,
             try:
                 result = f(*args, **kwargs)
             except Exception as ex:
+                # pf9: oslo.messaging wraps a declared error in
+                # ExpectedException, which has no message of its own
+                exc_info = getattr(ex, "exc_info", None)
+                if isinstance(exc_info, tuple) and exc_info[1]:
+                    ex = exc_info[1]
                 stop_info = {
                     "etype": reflection.get_class_name(ex),
                     "message": str(ex)
@@ -455,6 +510,10 @@ class _Profiler:
         self._log_ids = None
         # pf9: inbound X-OpenStack-Request-ID, set by web.py
         self.inbound_request_id = None
+        # pf9: set on every span, so that a collector can tell manual traces
+        # from automatic ones, and a change from a read, before it has seen
+        # the request's own span, which ends last
+        self.tags = {"osprofiler.mode": "auto" if self.always_on else "signed"}
 
     def get_shorten_id(self, uuid_id):
         """Return shorten id of a uuid that will be used in OpenTracing drivers
@@ -514,6 +573,9 @@ class _Profiler:
 
         :param info: Dict with useful info. It will be send in notification.
         """
+        # pf9: a stop with no matching start must not raise into the service
+        if not self._name:
+            return
         info = info or {}
         info["host"] = self._host
         name = self._name.pop()
@@ -530,8 +592,10 @@ class _Profiler:
                 info["openstack"] = _clean_ids(
                     ids.get("request_id"), ids.get("global_request_id"),
                     self.inbound_request_id)
-        self._notify("%s-stop" % name, info)
-        self._trace_stack.pop()
+        try:
+            self._notify("%s-stop" % name, info)
+        finally:
+            self._trace_stack.pop()
 
     def _notify(self, name, info):
         payload = {
@@ -541,6 +605,7 @@ class _Profiler:
             "parent_id": self.get_parent_id(),
             "timestamp": datetime.datetime.utcnow().strftime(
                 "%Y-%m-%dT%H:%M:%S.%f"),
+            "tags": self.tags,
         }
         if info:
             payload["info"] = info
