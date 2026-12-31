@@ -805,3 +805,72 @@ class ErrorSpanTestCase(test.TestCase):
         self.notify.side_effect = None
         self._log()
         self.assertEqual(3, self.notify.call_count)
+
+
+class AutomaticRbacTestCase(test.TestCase):
+    """Policy checks in an automatic trace: only the ones not allowed."""
+
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(profiler.clean)
+        patcher = mock.patch("osprofiler.profiler.notifier.notify")
+        self.notify = patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _check(self, decision, rule="r"):
+        rbac = {"rule": rule}
+        profiler.start("rbac.enforce", info={"rbac": rbac})
+        inside = profiler.get().get_id()
+        if decision:
+            rbac["decision"] = decision
+        profiler.stop(info={"rbac": rbac})
+        return inside
+
+    def _sent(self):
+        return [c.args[0] for c in self.notify.call_args_list]
+
+    def test_allowed_check_is_not_recorded(self):
+        profiler.init(None)
+        request = profiler.get().get_id()
+        # what runs inside the check belongs to the request, not to a span
+        # that is never sent
+        self.assertEqual(request, self._check("allow"))
+        self.assertEqual([], self._sent())
+        self.assertEqual(request, profiler.get().get_id())
+
+    def test_other_decisions_are_recorded(self):
+        for decision in ("deny", "fallback", None):
+            self.notify.reset_mock()
+            profiler.clean()
+            profiler.init(None)
+            request = profiler.get().get_id()
+            self._check(decision, rule="get_x")
+            start, stop = self._sent()
+            self.assertEqual("rbac.enforce-start", start["name"])
+            self.assertEqual("rbac.enforce-stop", stop["name"])
+            self.assertEqual(start["trace_id"], stop["trace_id"])
+            self.assertEqual(request, start["parent_id"])
+            self.assertEqual("get_x", start["info"]["rbac"]["rule"])
+            self.assertEqual(decision, stop["info"]["rbac"].get("decision"))
+            self.assertEqual(request, profiler.get().get_id())
+
+    def test_denials_per_request_are_limited(self):
+        profiler.init(None)
+        for _ in range(profiler.MAX_AUTOMATIC_DENIALS + 5):
+            self._check("deny")
+        self.assertEqual(2 * profiler.MAX_AUTOMATIC_DENIALS,
+                         len(self._sent()))
+
+    def test_spans_around_a_check_stay_paired(self):
+        profiler.init(None)
+        profiler.start("wsgi")
+        self._check("allow")
+        profiler.stop()
+        self.assertEqual(["wsgi-start", "wsgi-stop"],
+                         [p["name"] for p in self._sent()])
+
+    def test_manual_trace_records_every_check(self):
+        profiler.init("key")
+        self._check("allow")
+        self.assertEqual(["rbac.enforce-start", "rbac.enforce-stop"],
+                         [p["name"] for p in self._sent()])

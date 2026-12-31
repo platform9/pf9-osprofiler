@@ -485,6 +485,11 @@ class Trace:
         stop(info=info)
 
 
+# pf9: neutron checks every attribute of every row, so one list can be denied
+# hundreds of times. The first ones say why; each more costs about 0.2 ms.
+MAX_AUTOMATIC_DENIALS = 10
+
+
 class _Profiler:
 
     def __init__(self, hmac_key, base_id=None, parent_id=None):
@@ -499,6 +504,7 @@ class _Profiler:
         # any truthy value could reach utils.signed_pack and become a forgeable
         # signing key.
         self.always_on = hmac_key is None
+        self._denials = 0
         if not base_id:
             base_id = str(uuidutils.generate_uuid())
         self._trace_stack = collections.deque([base_id, parent_id or base_id])
@@ -553,6 +559,15 @@ class _Profiler:
                      trace element. (sql request, rpc message or url...)
         """
 
+        # pf9: an automatic trace records a policy check only if it is not
+        # allowed, which is known at stop. One neutron list makes 25 checks
+        # and a span for each took 20 to 30% more CPU on the whole request.
+        if self.always_on and name == "rbac.enforce":
+            self._name.append(name)
+            return
+        self._start(name, info)
+
+    def _start(self, name, info):
         info = info or {}
         info["host"] = self._host
         self._name.append(name)
@@ -579,6 +594,13 @@ class _Profiler:
         info = info or {}
         info["host"] = self._host
         name = self._name.pop()
+        if self.always_on and name == "rbac.enforce":
+            if ((info.get("rbac") or {}).get("decision") == "allow"
+                    or self._denials >= MAX_AUTOMATIC_DENIALS):
+                return
+            self._denials += 1
+            self._start(name, dict(info))
+            self._name.pop()
         # pf9: the request ids oslo.log prints, as span attributes; db spans
         # skip it since their parent span already carries it
         if name != "db":
