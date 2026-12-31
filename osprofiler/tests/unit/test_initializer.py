@@ -44,7 +44,8 @@ class InitializerTestCase(testtools.TestCase):
             host=host, conf=conf)
         notifier_set_mock.assert_called_once_with(mock.ANY)
         web_enable_mock.assert_called_once_with(
-            hmac_keys="hmac_keys", always_on=conf.profiler.always_on)
+            hmac_keys="hmac_keys", always_on=conf.profiler.always_on,
+            always_on_sql=conf.profiler.always_on_sql)
         rpc_enable_mock.assert_called_once_with()
 
         # the wrapper passed to notifier.set() must tee to the log and

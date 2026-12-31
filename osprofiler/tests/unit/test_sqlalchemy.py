@@ -160,6 +160,17 @@ class AlwaysOnSqlExclusionTestCase(test.TestCase):
         profiler.init(None, base_id="b", parent_id="p")
         self.assertTrue(sqlalchemy._skip_sql())
 
+    def test_always_on_sql_records_the_statement_without_values(self):
+        profiler.init(None, base_id="b", parent_id="p")
+        with mock.patch("osprofiler.web._ALWAYS_ON_SQL", True):
+            self.assertFalse(sqlalchemy._skip_sql())
+            with mock.patch("osprofiler.profiler.start") as start:
+                sqlalchemy._before_cursor_execute("db")(
+                    mock.MagicMock(), None, "select %s", ("secret",), None,
+                    False)
+        start.assert_called_once_with("db", info={
+            "db": {"statement": "select %s", "params": None}})
+
     def test_no_profiler_does_not_skip(self):
         # _skip_sql must be usable as a plain guard with no trace in flight
         self.assertFalse(sqlalchemy._skip_sql())

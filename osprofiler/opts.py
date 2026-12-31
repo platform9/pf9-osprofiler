@@ -108,7 +108,17 @@ Trace requests automatically, without a signed trace header.
 
 A request with a sampled W3C traceparent header joins that trace, and a
 request that changes something starts one if it has no traceparent. These
-traces hold HTTP, RPC and policy spans only, never SQL queries or arguments.
+traces never hold arguments, and SQL queries only with always_on_sql.
+""")
+
+_always_on_sql_opt = cfg.BoolOpt(
+    "always_on_sql",
+    default=False,
+    help="""
+Also record SQL queries in the automatic traces of always_on.
+
+Needs trace_sqlalchemy. The statement is recorded without its parameters. Each
+query adds a span inside the request, so measure the cost before enabling it.
 """)
 # pf9 end
 
@@ -192,6 +202,7 @@ _PROFILER_OPTS = [
     _trace_requests_opt,
     _hmac_keys_opt,
     _always_on_opt,
+    _always_on_sql_opt,
     _connection_string_opt,
     _es_doc_type_opt,
     _es_scroll_time_opt,

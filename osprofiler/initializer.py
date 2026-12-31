@@ -21,6 +21,7 @@ from osprofiler import _utils as utils
 from osprofiler import notifier
 from osprofiler import requests
 from osprofiler import rpc
+from osprofiler import steps
 from osprofiler import web
 
 LOG = logging.getLogger(__name__)
@@ -66,10 +67,12 @@ def init_from_conf(conf, context, project, service, host, **kwargs):
         **kwargs)
     notifier.set(functools.partial(_log_and_notify, _notifier))
     web.enable(hmac_keys=conf.profiler.hmac_keys,
-               always_on=conf.profiler.always_on)
+               always_on=conf.profiler.always_on,
+               always_on_sql=conf.profiler.always_on_sql)
     rpc.enable()
+    steps.enable()
     # pf9: says which copy runs, because an overlay can shadow the image's own
-    LOG.info("osprofiler loaded from %s, always_on=%s", __file__,
-             conf.profiler.always_on)
+    LOG.info("osprofiler loaded from %s, always_on=%s, always_on_sql=%s",
+             __file__, conf.profiler.always_on, conf.profiler.always_on_sql)
     if conf.profiler.trace_requests:
         requests.enable()

@@ -19,6 +19,7 @@ import logging as log
 from oslo_utils import reflection
 
 from osprofiler import profiler
+from osprofiler import web
 
 LOG = log.getLogger(__name__)
 
@@ -73,8 +74,8 @@ def wrap_session(sqlalchemy, sess):
 def _skip_sql():
     """True when the current trace must not record SQL spans.
 
-    Always-on traces skip SQL because the per-query latency is not worth paying
-    on every request. Signed traces keep it.
+    Always-on traces skip SQL unless [profiler] always_on_sql is set, because
+    each query adds a span inside the request. Signed traces keep it.
 
     MUST gate all three listeners, never just the before-hook: there is one
     start (_before_cursor_execute) and two stops (_after_cursor_execute and
@@ -82,7 +83,7 @@ def _skip_sql():
     first query's stop pops the WSGI span and the second raises IndexError out
     of profiler.stop() into the request. See precondition 6.
     """
-    return profiler.is_always_on()
+    return profiler.is_always_on() and not web._ALWAYS_ON_SQL
 
 
 def _before_cursor_execute(name):
@@ -93,7 +94,8 @@ def _before_cursor_execute(name):
             return
         info = {"db": {
             "statement": statement,
-            "params": params}
+            # values can be personal data, so automatic traces leave them out
+            "params": None if profiler.is_always_on() else params}
         }
         profiler.start(name, info=info)
         # pf9: the profiler whose span this query has open, see handle_error

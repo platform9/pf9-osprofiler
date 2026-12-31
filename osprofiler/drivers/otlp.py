@@ -418,8 +418,9 @@ class OTLP(base.Driver):
         if info.get("db"):
             # DB calls
             tags["db.statement"] = info["db"]["statement"]
-            tags["db.params"] = utils.redact(
-                jsonutils.dumps(info["db"]["params"]), 4096)
+            if info["db"].get("params") is not None:
+                tags["db.params"] = utils.redact(
+                    jsonutils.dumps(info["db"]["params"]), 4096)
         elif info.get("request"):
             # WSGI call
             tags["http.path"] = info["request"]["path"]

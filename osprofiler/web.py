@@ -107,8 +107,9 @@ def get_trace_id_headers():
 
 _ENABLED = None
 _HMAC_KEYS = None
-# pf9: [profiler] always_on
+# pf9: [profiler] always_on and always_on_sql
 _ALWAYS_ON = False
+_ALWAYS_ON_SQL = False
 
 
 def disable():
@@ -117,15 +118,17 @@ def disable():
     _ENABLED = False
 
 
-def enable(hmac_keys=None, always_on=False):
+def enable(hmac_keys=None, always_on=False, always_on_sql=False):
     """Enable middleware.
 
     :param hmac_keys: Comma-separated HMAC keys for traditional tracing.
     :param always_on: Also trace requests that carry no signed header.
+    :param always_on_sql: Record SQL queries in those traces too.
     """
-    global _ENABLED, _HMAC_KEYS, _ALWAYS_ON
+    global _ENABLED, _HMAC_KEYS, _ALWAYS_ON, _ALWAYS_ON_SQL
     _ENABLED = True
     _ALWAYS_ON = always_on
+    _ALWAYS_ON_SQL = always_on_sql
     _HMAC_KEYS = utils.split(hmac_keys or "")
 
 
